@@ -21,6 +21,7 @@ class WorldStateRow(Base):
     version: Mapped[int] = mapped_column(Integer, default=0)
     action_count: Mapped[int] = mapped_column(Integer, default=0)
     current_node_id: Mapped[str] = mapped_column(String, default="")
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class EntityRow(Base):
@@ -47,6 +48,30 @@ class GameEventRow(Base):
     payload: Mapped[dict] = mapped_column(JSON)
 
 
+class CharacterProfileRow(Base):
+    """玩家人物卡库（主界面 CRUD，独立于单局存档，重开不丢失）"""
+
+    __tablename__ = "character_profiles"
+
+    profile_id: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str] = mapped_column(String)
+    data: Mapped[dict] = mapped_column(JSON)
+
+
+class LLMConfigRow(Base):
+    """多 LLM 配置库（支持前端 CRUD 与一键热切换）"""
+
+    __tablename__ = "llm_configs"
+
+    config_id: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str] = mapped_column(String)
+    base_url: Mapped[str] = mapped_column(String)
+    model: Mapped[str] = mapped_column(String)
+    api_key: Mapped[str] = mapped_column(String, default="")
+    temperature: Mapped[float] = mapped_column(default=0.7)
+    is_active: Mapped[bool] = mapped_column(default=False)
+
+
 # ==================== Mapper / Repository ====================
 
 
@@ -59,20 +84,35 @@ class GameStore:
         Base.metadata.create_all(self.engine)
 
     def reset(self) -> None:
-        """清空并重建所有表（用于重开新局或测试）"""
-        Base.metadata.drop_all(self.engine)
+        """清空当前对局表（保留人物卡库与 LLM 配置库）"""
+        game_tables = [
+            WorldStateRow.__table__,
+            EntityRow.__table__,
+            MapNodeRow.__table__,
+            GameEventRow.__table__,
+        ]
+        Base.metadata.drop_all(self.engine, tables=game_tables)
         Base.metadata.create_all(self.engine)
 
     # ---------- WorldState CRUD ----------
 
-    def save_world(self, version: int, action_count: int, current_node_id: str) -> None:
+    def save_world(
+        self,
+        version: int,
+        action_count: int,
+        current_node_id: str,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
         with Session(self.engine) as session:
+            existing = session.get(WorldStateRow, 1)
+            final_meta = meta if meta is not None else (existing.meta if existing else {})
             session.merge(
                 WorldStateRow(
                     id=1,
                     version=version,
                     action_count=action_count,
                     current_node_id=current_node_id,
+                    meta=final_meta,
                 )
             )
             session.commit()
@@ -86,6 +126,7 @@ class GameStore:
                 "version": row.version,
                 "action_count": row.action_count,
                 "current_node_id": row.current_node_id,
+                "meta": row.meta or {},
             }
 
     # ---------- Entity CRUD ----------
@@ -171,6 +212,133 @@ class GameStore:
                 }
                 for r in rows
             ]
+
+    # ---------- CharacterProfile CRUD ----------
+
+    def save_character_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        with Session(self.engine) as session:
+            session.merge(
+                CharacterProfileRow(
+                    profile_id=profile["profile_id"],
+                    name=profile["name"],
+                    data=profile,
+                )
+            )
+            session.commit()
+        return profile
+
+    def get_character_profile(self, profile_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(CharacterProfileRow, profile_id)
+            return row.data if row else None
+
+    def list_character_profiles(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.scalars(select(CharacterProfileRow)).all()
+            return [r.data for r in rows]
+
+    def delete_character_profile(self, profile_id: str) -> bool:
+        with Session(self.engine) as session:
+            row = session.get(CharacterProfileRow, profile_id)
+            if row is None:
+                return False
+            session.delete(row)
+            session.commit()
+            return True
+
+    # ---------- LLMConfig CRUD ----------
+
+    def save_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        with Session(self.engine) as session:
+            if cfg.get("is_active"):
+                for other in session.scalars(select(LLMConfigRow)).all():
+                    other.is_active = False
+            session.merge(
+                LLMConfigRow(
+                    config_id=cfg["config_id"],
+                    name=cfg["name"],
+                    base_url=cfg["base_url"],
+                    model=cfg["model"],
+                    api_key=cfg.get("api_key", ""),
+                    temperature=float(cfg.get("temperature", 0.7)),
+                    is_active=bool(cfg.get("is_active", False)),
+                )
+            )
+            session.commit()
+        return self.get_llm_config(cfg["config_id"]) or cfg
+
+    def get_llm_config(self, config_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(LLMConfigRow, config_id)
+            if row is None:
+                return None
+            return {
+                "config_id": row.config_id,
+                "name": row.name,
+                "base_url": row.base_url,
+                "model": row.model,
+                "api_key": row.api_key,
+                "temperature": row.temperature,
+                "is_active": row.is_active,
+            }
+
+    def list_llm_configs(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.scalars(select(LLMConfigRow)).all()
+            return [
+                {
+                    "config_id": r.config_id,
+                    "name": r.name,
+                    "base_url": r.base_url,
+                    "model": r.model,
+                    "api_key": r.api_key,
+                    "temperature": r.temperature,
+                    "is_active": r.is_active,
+                }
+                for r in rows
+            ]
+
+    def get_active_llm_config(self) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.scalars(
+                select(LLMConfigRow).where(LLMConfigRow.is_active.is_(True))
+            ).first()
+            if row is None:
+                return None
+            return {
+                "config_id": row.config_id,
+                "name": row.name,
+                "base_url": row.base_url,
+                "model": row.model,
+                "api_key": row.api_key,
+                "temperature": row.temperature,
+                "is_active": row.is_active,
+            }
+
+    def activate_llm_config(self, config_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            target = session.get(LLMConfigRow, config_id)
+            if target is None:
+                return None
+            for r in session.scalars(select(LLMConfigRow)).all():
+                r.is_active = r.config_id == config_id
+            session.commit()
+        return self.get_llm_config(config_id)
+
+    def delete_llm_config(self, config_id: str) -> bool:
+        with Session(self.engine) as session:
+            row = session.get(LLMConfigRow, config_id)
+            if row is None:
+                return False
+            was_active = row.is_active
+            session.delete(row)
+            session.commit()
+            if was_active:
+                first_left = session.scalars(select(LLMConfigRow)).first()
+                if first_left is not None:
+                    first_left.is_active = True
+                    session.commit()
+            return True
 
 
 if __name__ == "__main__":
@@ -286,6 +454,133 @@ if __name__ == "__main__":
                 }
                 for r in rows
             ]
+
+    # ---------- CharacterProfile CRUD ----------
+
+    def save_character_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        with Session(self.engine) as session:
+            session.merge(
+                CharacterProfileRow(
+                    profile_id=profile["profile_id"],
+                    name=profile["name"],
+                    data=profile,
+                )
+            )
+            session.commit()
+        return profile
+
+    def get_character_profile(self, profile_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(CharacterProfileRow, profile_id)
+            return row.data if row else None
+
+    def list_character_profiles(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.scalars(select(CharacterProfileRow)).all()
+            return [r.data for r in rows]
+
+    def delete_character_profile(self, profile_id: str) -> bool:
+        with Session(self.engine) as session:
+            row = session.get(CharacterProfileRow, profile_id)
+            if row is None:
+                return False
+            session.delete(row)
+            session.commit()
+            return True
+
+    # ---------- LLMConfig CRUD ----------
+
+    def save_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        with Session(self.engine) as session:
+            if cfg.get("is_active"):
+                for other in session.scalars(select(LLMConfigRow)).all():
+                    other.is_active = False
+            session.merge(
+                LLMConfigRow(
+                    config_id=cfg["config_id"],
+                    name=cfg["name"],
+                    base_url=cfg["base_url"],
+                    model=cfg["model"],
+                    api_key=cfg.get("api_key", ""),
+                    temperature=float(cfg.get("temperature", 0.7)),
+                    is_active=bool(cfg.get("is_active", False)),
+                )
+            )
+            session.commit()
+        return self.get_llm_config(cfg["config_id"]) or cfg
+
+    def get_llm_config(self, config_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(LLMConfigRow, config_id)
+            if row is None:
+                return None
+            return {
+                "config_id": row.config_id,
+                "name": row.name,
+                "base_url": row.base_url,
+                "model": row.model,
+                "api_key": row.api_key,
+                "temperature": row.temperature,
+                "is_active": row.is_active,
+            }
+
+    def list_llm_configs(self) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            rows = session.scalars(select(LLMConfigRow)).all()
+            return [
+                {
+                    "config_id": r.config_id,
+                    "name": r.name,
+                    "base_url": r.base_url,
+                    "model": r.model,
+                    "api_key": r.api_key,
+                    "temperature": r.temperature,
+                    "is_active": r.is_active,
+                }
+                for r in rows
+            ]
+
+    def get_active_llm_config(self) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.scalars(
+                select(LLMConfigRow).where(LLMConfigRow.is_active.is_(True))
+            ).first()
+            if row is None:
+                return None
+            return {
+                "config_id": row.config_id,
+                "name": row.name,
+                "base_url": row.base_url,
+                "model": row.model,
+                "api_key": row.api_key,
+                "temperature": row.temperature,
+                "is_active": row.is_active,
+            }
+
+    def activate_llm_config(self, config_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            target = session.get(LLMConfigRow, config_id)
+            if target is None:
+                return None
+            for r in session.scalars(select(LLMConfigRow)).all():
+                r.is_active = r.config_id == config_id
+            session.commit()
+        return self.get_llm_config(config_id)
+
+    def delete_llm_config(self, config_id: str) -> bool:
+        with Session(self.engine) as session:
+            row = session.get(LLMConfigRow, config_id)
+            if row is None:
+                return False
+            was_active = row.is_active
+            session.delete(row)
+            session.commit()
+            if was_active:
+                first_left = session.scalars(select(LLMConfigRow)).first()
+                if first_left is not None:
+                    first_left.is_active = True
+                    session.commit()
+            return True
 
 
 if __name__ == "__main__":

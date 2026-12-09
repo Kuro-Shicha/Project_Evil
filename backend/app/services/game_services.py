@@ -1,95 +1,137 @@
 from app.core.dice import CheckOutcome, roll_check
-from app.core.models import Attributes, Entity, MapNode, NodeType
+from app.core.models import Attributes, Entity, MapNode, NodeType, StatusEffect
+from app.core.world_loader import load_world_template
 from app.database.store import GameStore
+
+
+VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+
+# 不同风险等级在自由检定失败时的确定性代价
+RISK_HP_PENALTY = {
+    "low": {"failure": 0, "critical_failure": 5},
+    "medium": {"failure": 8, "critical_failure": 15},
+    "high": {"failure": 15, "critical_failure": 25},
+}
 
 
 class GameService:
     def __init__(self, store: GameStore):
         self.store = store
 
-    def init_demo_world(self) -> dict:
-        # 创建 3 个连通的测试地图节点
-        node1 = MapNode(
-            node_id="node_1",
-            node_name="起点酒馆",
-            node_type=NodeType.TOWN,
-            difficulty=0,
-            neighbor_nodes=["node_2"],
-            visited=True,
-        )
-        node2 = MapNode(
-            node_id="node_2",
-            node_name="迷雾森林",
-            node_type=NodeType.EVENT,
-            difficulty=5,
-            neighbor_nodes=["node_1", "node_3"],
-            visited=False,
-        )
-        node3 = MapNode(
-            node_id="node_3",
-            node_name="阴暗山洞",
-            node_type=NodeType.COMBAT,
-            difficulty=10,
-            neighbor_nodes=["node_2"],
-            visited=False,
-        )
+    def init_world(
+        self,
+        world_id: str = "dark_forest",
+        player_name: str = "无名旅者",
+        allocation: dict[str, int] | None = None,
+    ) -> dict:
+        """从世界观 JSON 剧本插件初始化全新一局游戏（支持玩家自定义 60 点建卡）"""
+        tpl = load_world_template(world_id)
+        alloc = allocation or {
+            "strength": 15,
+            "dexterity": 15,
+            "intelligence": 10,
+            "fortune": 10,
+            "will": 5,
+            "tolerance": 5,
+        }
+        attrs = Attributes.from_player_allocation(**alloc)
+        max_hp = 60 + attrs.tolerance
+        max_mp = 20 + attrs.intelligence // 2
 
-        # 创建测试玩家（60 点自由属性 + 每项基础 30，开局 0 颗额外骰）
         player = Entity(
             entity_id="player_1",
-            name="测试玩家",
+            name=player_name.strip() or "无名旅者",
             is_player=True,
-            attributes=Attributes.from_player_allocation(
-                strength=20, dexterity=15, intelligence=10, fortune=10, will=5
-            ),
-            hp=100,
-            max_hp=100,
-            mp=50,
-            max_mp=50,
+            attributes=attrs,
+            hp=max_hp,
+            max_hp=max_hp,
+            mp=max_mp,
+            max_mp=max_mp,
             extra_dice=[],
             status_effects=[],
         )
 
-        # 创建测试敌人
-        enemy = Entity(
-            entity_id="enemy_1",
-            name="测试敌人",
-            is_player=False,
-            attributes=Attributes(
-                strength=45,
-                dexterity=40,
-                intelligence=30,
-                fortune=35,
-                will=35,
-                tolerance=40,
-            ),
-            hp=80,
-            max_hp=80,
-            mp=30,
-            max_mp=30,
-            extra_dice=[4, 6],
-            status_effects=[],
-        )
-
-        # 写入 SQLite
-        for node in (node1, node2, node3):
-            self.store.save_node(node)
+        self.store.reset()
+        for node in tpl.nodes:
+            node_copy = node.model_copy(
+                update={"visited": node.node_id == tpl.start_node_id}
+            )
+            self.store.save_node(node_copy)
+        for enemy in tpl.enemies:
+            self.store.save_entity(enemy)
         self.store.save_entity(player)
-        self.store.save_entity(enemy)
-        self.store.save_world(version=0, action_count=0, current_node_id="node_1")
-
+        self.store.save_world(
+            version=0,
+            action_count=0,
+            current_node_id=tpl.start_node_id,
+            meta={
+                "world_id": tpl.world_id,
+                "title": tpl.title,
+                "genre": tpl.genre,
+                "background_prompt": tpl.background_prompt,
+                "goal": tpl.goal,
+            },
+        )
         return self.get_snapshot()
+
+    def init_demo_world(self) -> dict:
+        return self.init_world(world_id="dark_forest")
 
     def get_snapshot(self) -> dict:
         # 从数据库读取最新权威状态（F5 刷新直接用它恢复）
         world = self.store.get_world()
         if world is None:
             raise RuntimeError("世界尚未初始化，请先调用 init_demo_world()")
+
         current_node = self.store.get_node(world["current_node_id"])
+        all_nodes = {n.node_id: n for n in self.store.list_nodes()}
+        all_entities = {e.entity_id: e for e in self.store.list_entities()}
+
+        def _serialize_entity(ent: Entity) -> dict:
+            data = ent.model_dump(mode="json")
+            data["effective_attributes"] = ent.get_effective_attributes().model_dump()
+            return data
+
+        neighbor_info = []
+        node_enemies = []
+        if current_node:
+            for nid in current_node.neighbor_nodes:
+                if nid in all_nodes:
+                    neighbor_info.append(
+                        {
+                            "node_id": nid,
+                            "node_name": all_nodes[nid].node_name,
+                            "node_type": all_nodes[nid].node_type.value,
+                        }
+                    )
+            for eid in current_node.enemy_ids:
+                if eid in all_entities:
+                    node_enemies.append(_serialize_entity(all_entities[eid]))
+
+        all_nodes_summary = [
+            {
+                "node_id": n.node_id,
+                "node_name": n.node_name,
+                "node_type": n.node_type.value,
+                "difficulty": n.difficulty,
+                "neighbor_nodes": n.neighbor_nodes,
+                "visited": n.visited,
+            }
+            for n in all_nodes.values()
+        ]
+
         return {
-            "world": world,
+            "world": {
+                "version": world["version"],
+                "action_count": world["action_count"],
+                "current_node_id": world["current_node_id"],
+            },
+            "world_meta": world.get("meta") or {},
             "current_node": current_node.model_dump(mode="json") if current_node else None,
-            "entities": [e.model_dump(mode="json") for e in self.store.list_entities()],
+            "neighbors": neighbor_info,
+            "all_nodes": all_nodes_summary,
+            "node_enemies": node_enemies,
+            "player": _serialize_entity(all_entities["player_1"]) if "player_1" in all_entities else None,
         }
 
     def move_to(self, target_node_id: str, player_id: str = "player_1") -> dict:
@@ -110,7 +152,6 @@ class GameService:
         if target_node_id not in current_node.neighbor_nodes:
             raise ValueError(f"无法从【{current_node.node_name}】直接前往【{target_node.node_name}】")
 
-        # 更新节点与世界进度
         target_node.visited = True
         new_action_count = world["action_count"] + 1
         new_version = world["version"] + 1
@@ -127,6 +168,7 @@ class GameService:
             payload={
                 "from": current_node.node_id,
                 "to": target_node.node_id,
+                "to_type": target_node.node_type.value,
                 "action_count": new_action_count,
             },
         )
@@ -151,7 +193,6 @@ class GameService:
                 if len(player.extra_dice) < 5:
                     player.extra_dice.append(gained_die)
                 else:
-                    # 满 5 颗时，如果新骰子面数更大则替换最小的那颗
                     min_idx = player.extra_dice.index(min(player.extra_dice))
                     if gained_die > player.extra_dice[min_idx]:
                         player.extra_dice[min_idx] = gained_die
@@ -165,6 +206,7 @@ class GameService:
             )
             bonus_dice_event = {
                 "luck_outcome": outcome.value,
+                "luck_roll": {**luck_result, "attr_name": "fortune", "outcome": outcome.value},
                 "gained_die": gained_die,
                 "extra_dice": player.extra_dice,
             }
@@ -181,7 +223,135 @@ class GameService:
             "bonus_dice_event": bonus_dice_event,
         }
 
-    def attack(self, attacker_id: str, defender_id: str) -> dict:
+    def town_rest(self, player_id: str = "player_1") -> dict:
+        """城镇专属原子动作：休整回满血蓝并清除负面异常状态"""
+        world = self.store.get_world()
+        if world is None:
+            raise RuntimeError("世界尚未初始化")
+
+        current_node = self.store.get_node(world["current_node_id"])
+        player = self.store.get_entity(player_id)
+        if current_node is None or player is None:
+            raise ValueError("节点或玩家不存在")
+        if not player.is_alive:
+            raise ValueError(f"{player.name}已死亡，无法休整")
+        if current_node.node_type != NodeType.TOWN:
+            raise ValueError(f"当前位于【{current_node.node_name}】（{current_node.node_type.value}节点），只有在城镇节点才能休整")
+
+        healed_hp = player.max_hp - player.hp
+        healed_mp = player.max_mp - player.mp
+        cleared_effects = [e.name for e in player.status_effects]
+
+        player.hp = player.max_hp
+        player.mp = player.max_mp
+        player.status_effects = []
+
+        new_version = world["version"] + 1
+        self.store.save_entity(player)
+        self.store.save_world(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+        )
+        payload = {
+            "player_id": player.entity_id,
+            "healed_hp": healed_hp,
+            "healed_mp": healed_mp,
+            "cleared_effects": cleared_effects,
+            "hp": player.hp,
+            "mp": player.mp,
+        }
+        self.store.append_event(version=new_version, event_type="town_rest", payload=payload)
+        return {"version": new_version, **payload}
+
+    def attribute_check(
+        self,
+        attr_name: str,
+        risk_level: str = "medium",
+        player_id: str = "player_1",
+        intent_summary: str = "",
+    ) -> dict:
+        """万能自由检定原语：接住玩家在任意场景下的自由创意行动"""
+        if attr_name not in VALID_ATTRS:
+            raise ValueError(f"不支持的属性名: {attr_name}，可选: {VALID_ATTRS}")
+        if risk_level not in RISK_HP_PENALTY:
+            risk_level = "medium"
+
+        world = self.store.get_world()
+        if world is None:
+            raise RuntimeError("世界尚未初始化")
+        current_node = self.store.get_node(world["current_node_id"])
+        player = self.store.get_entity(player_id)
+        if current_node is None or player is None:
+            raise ValueError("节点或玩家不存在")
+        if not player.is_alive:
+            raise ValueError(f"{player.name}已死亡，无法行动")
+
+        effective_attrs = player.get_effective_attributes()
+        attr_value = getattr(effective_attrs, attr_name)
+        roll_res = roll_check(
+            attr_value,
+            extra_dice=player.extra_dice,
+            difficulty=current_node.difficulty,
+        )
+        outcome = roll_res["outcome"]
+
+        hp_delta = 0
+        added_status = None
+        if outcome == CheckOutcome.CRITICAL_SUCCESS:
+            # 大成功：振奋恢复少量体力
+            hp_delta = min(5, player.max_hp - player.hp)
+            player.hp += hp_delta
+        elif outcome == CheckOutcome.FAILURE:
+            loss = RISK_HP_PENALTY[risk_level]["failure"]
+            hp_delta = -loss
+            player.hp = max(0, player.hp - loss)
+        elif outcome == CheckOutcome.CRITICAL_FAILURE:
+            loss = RISK_HP_PENALTY[risk_level]["critical_failure"]
+            hp_delta = -loss
+            player.hp = max(0, player.hp - loss)
+            if risk_level == "high":
+                effect = StatusEffect(name="轻伤", modifier={attr_name: -10}, duration=3)
+                player.status_effects.append(effect)
+                added_status = effect.name
+
+        if player.hp == 0:
+            player.is_alive = False
+
+        new_version = world["version"] + 1
+        self.store.save_entity(player)
+        self.store.save_world(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+        )
+
+        payload = {
+            "player_id": player.entity_id,
+            "node_id": current_node.node_id,
+            "node_type": current_node.node_type.value,
+            "attr_name": attr_name,
+            "risk_level": risk_level,
+            "intent_summary": intent_summary,
+            "roll_result": {**roll_res, "attr_name": attr_name, "outcome": outcome.value},
+            "hp_delta": hp_delta,
+            "added_status": added_status,
+            "player_hp": player.hp,
+            "player_is_alive": player.is_alive,
+        }
+        self.store.append_event(version=new_version, event_type="attribute_check", payload=payload)
+        return {"version": new_version, **payload}
+
+    def attack(
+        self,
+        attacker_id: str,
+        defender_id: str,
+        attr_name: str = "strength",
+    ) -> dict:
+        """战斗节点专属动作：支持用力量平砍、智力法术、敏捷偷袭等不同属性进攻"""
+        if attr_name not in VALID_ATTRS:
+            attr_name = "strength"
+
         world = self.store.get_world()
         if world is None:
             raise RuntimeError("世界尚未初始化")
@@ -193,52 +363,48 @@ class GameService:
         if attacker is None or defender is None or current_node is None:
             raise ValueError("攻击者、目标或当前节点不存在")
 
-        # 判断攻击者和防御者是否存活（守住不变量 1：死人不可再被交互/攻击）
+        # 强校验：只能在战斗节点攻击当前节点里的敌人
+        if current_node.node_type != NodeType.COMBAT:
+            raise ValueError(f"当前位于【{current_node.node_name}】（非战斗节点），这里没有可攻击的敌人")
+        if defender.entity_id not in current_node.enemy_ids:
+            raise ValueError(f"{defender.name}不在当前节点【{current_node.node_name}】中，无法攻击")
+
+        # 判断双方是否存活（守住不变量 1：死人不可再被交互/攻击）
         if not attacker.is_alive:
             raise ValueError(f"{attacker.name}已死亡，无法攻击")
         if not defender.is_alive:
             raise ValueError(f"{defender.name}已死亡，无法再次攻击")
 
-        # 攻击判定
-        strength = attacker.get_effective_attributes().strength
+        atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
         tolerance = defender.get_effective_attributes().tolerance
         attack_result = roll_check(
-            strength,
+            atk_stat,
             extra_dice=attacker.extra_dice,
             difficulty=current_node.difficulty,
         )
         outcome = attack_result["outcome"]
 
-        # 基础伤害：用力量与耐受差值保底（避免 final_value 越小伤害越低的反转）
-        base_damage = max(8, strength // 2 - tolerance // 4)
+        base_damage = max(8, atk_stat // 2 - tolerance // 4)
         damage = 0
         backlash_damage = 0
 
         if outcome == CheckOutcome.CRITICAL_SUCCESS:
-            # 大成功：造成额外伤害
             damage = base_damage + 10
         elif outcome == CheckOutcome.SUCCESS:
-            # 普通成功：造成基础伤害
             damage = base_damage
         elif outcome == CheckOutcome.HARD_SUCCESS:
-            # 艰难成功：伤害降低
             damage = max(1, base_damage - 5)
         elif outcome == CheckOutcome.CRITICAL_FAILURE:
-            # 大失败：攻击者受到反噬伤害
             backlash_damage = 5
             attacker.hp = max(0, attacker.hp - backlash_damage)
             if attacker.hp == 0:
                 attacker.is_alive = False
-        else:
-            # 普通失败：不造成伤害
-            pass
 
         if damage > 0:
             defender.hp = max(0, defender.hp - damage)
             if defender.hp == 0:
                 defender.is_alive = False
 
-        # 写回 SQLite 并递增版本号
         new_version = world["version"] + 1
         self.store.save_entity(attacker)
         self.store.save_entity(defender)
@@ -248,11 +414,12 @@ class GameService:
             current_node_id=world["current_node_id"],
         )
 
-        # 把枚举转成字符串方便存 JSON 事件
-        serializable_roll = {**attack_result, "outcome": outcome.value}
+        serializable_roll = {**attack_result, "attr_name": attr_name, "outcome": outcome.value}
         event_payload = {
             "attacker_id": attacker.entity_id,
             "defender_id": defender.entity_id,
+            "defender_name": defender.name,
+            "attr_name": attr_name,
             "attack_result": serializable_roll,
             "damage": damage,
             "backlash_damage": backlash_damage,
@@ -275,32 +442,4 @@ class GameService:
                 payload={"entity_id": defender.entity_id, "killed_by": attacker.entity_id},
             )
 
-        return {
-            "version": new_version,
-            **event_payload,
-        }
-
-
-if __name__ == "__main__":
-    store = GameStore("sqlite:///:memory:")
-    service = GameService(store)
-
-    # 1. 初始化世界
-    snap = service.init_demo_world()
-    print("初始化完成，当前节点:", snap["current_node"]["node_name"])
-
-    # 2. 连续移动 5 次，触发运气掉骰子机制
-    route = ["node_2", "node_3", "node_2", "node_1", "node_2"]
-    for target in route:
-        res = service.move_to(target)
-        print(f"移动到 {res['current_node']['node_name']} (第 {res['action_count']} 次行动, v{res['version']})")
-        if res["bonus_dice_event"]:
-            print("  -> 触发 5 次行动运气判定:", res["bonus_dice_event"])
-
-    # 3. 发动一次攻击
-    atk = service.attack("player_1", "enemy_1")
-    print(
-        f"攻击结果: {atk['attack_result']['outcome']} | "
-        f"伤害={atk['damage']} | 反噬={atk['backlash_damage']} | "
-        f"敌人剩余HP={atk['defender_hp']} (v{atk['version']})"
-    )
+        return {"version": new_version, **event_payload}

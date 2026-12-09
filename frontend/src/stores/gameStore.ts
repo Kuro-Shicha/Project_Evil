@@ -1,0 +1,348 @@
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import {
+  activateLLMConfig,
+  createCharacter,
+  createLLMConfig,
+  deleteCharacter,
+  deleteLLMConfig,
+  deleteWorldTemplate,
+  fetchCharacters,
+  fetchLLMConfigs,
+  fetchSnapshot,
+  fetchWorlds,
+  resetGame,
+  startNewGame,
+  streamAction,
+  updateCharacter,
+  updateLLMConfig,
+  updateWorldTemplate,
+  uploadWorldTemplate,
+} from '../api/client'
+import type {
+  CharacterProfile,
+  FeedItem,
+  GameSnapshot,
+  LLMConfigItem,
+  WorldTemplateSummary,
+} from '../types/game'
+
+function nowTime(): string {
+  return new Date().toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+export const useGameStore = defineStore('game', () => {
+  const activeView = ref<'home' | 'play'>('home')
+
+  const snapshot = ref<GameSnapshot | null>(null)
+  const worlds = ref<WorldTemplateSummary[]>([])
+  const characters = ref<CharacterProfile[]>([])
+  const llmConfigs = ref<LLMConfigItem[]>([])
+
+  const feed = ref<FeedItem[]>([])
+  const isStreaming = ref(false)
+  const isLoading = ref(false)
+  const connectionError = ref<string | null>(null)
+
+  const activeLLM = computed(
+    () => llmConfigs.value.find((c) => c.is_active) ?? null,
+  )
+
+  async function bootstrap() {
+    isLoading.value = true
+    connectionError.value = null
+    try {
+      const [snap, worldList, charList, llmData] = await Promise.all([
+        fetchSnapshot(),
+        fetchWorlds(),
+        fetchCharacters(),
+        fetchLLMConfigs(),
+      ])
+      snapshot.value = snap
+      worlds.value = worldList
+      characters.value = charList
+      llmConfigs.value = llmData.configs
+
+      if (feed.value.length === 0 && snap.current_node) {
+        feed.value.push({
+          id: `init-${Date.now()}`,
+          role: 'dm',
+          text: snap.current_node.description,
+          timestamp: nowTime(),
+        })
+      }
+    } catch (err) {
+      connectionError.value =
+        err instanceof Error
+          ? err.message
+          : '无法连接后端服务（请确认 uvicorn 已启动在 8000 端口）'
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  async function loadWorlds() {
+    worlds.value = await fetchWorlds()
+  }
+
+  async function loadCharacters() {
+    characters.value = await fetchCharacters()
+  }
+
+  async function loadLLMConfigs() {
+    const data = await fetchLLMConfigs()
+    llmConfigs.value = data.configs
+  }
+
+  // ---------- 人物卡 CRUD ----------
+
+  async function saveCharacter(
+    payload: { name: string; bio: string; allocation: Record<string, number> },
+    profileId?: string,
+  ) {
+    if (profileId) {
+      await updateCharacter(profileId, payload)
+    } else {
+      await createCharacter(payload)
+    }
+    await loadCharacters()
+  }
+
+  async function removeCharacter(profileId: string) {
+    await deleteCharacter(profileId)
+    await loadCharacters()
+  }
+
+  // ---------- 世界观 CRUD ----------
+
+  async function saveWorld(rawTemplate: Record<string, unknown>, existingWorldId?: string) {
+    if (existingWorldId) {
+      await updateWorldTemplate(existingWorldId, rawTemplate)
+    } else {
+      await uploadWorldTemplate(rawTemplate)
+    }
+    await loadWorlds()
+  }
+
+  async function removeWorld(worldId: string) {
+    await deleteWorldTemplate(worldId)
+    await loadWorlds()
+  }
+
+  // ---------- LLM CRUD & 热切换 ----------
+
+  async function saveLLM(
+    payload: {
+      name: string
+      base_url: string
+      model: string
+      api_key?: string
+      temperature: number
+      is_active?: boolean
+    },
+    configId?: string,
+  ) {
+    if (configId) {
+      await updateLLMConfig(configId, payload)
+    } else {
+      await createLLMConfig({
+        name: payload.name,
+        base_url: payload.base_url,
+        model: payload.model,
+        api_key: payload.api_key ?? '',
+        temperature: payload.temperature,
+        is_active: payload.is_active,
+      })
+    }
+    await loadLLMConfigs()
+  }
+
+  async function switchLLM(configId: string) {
+    await activateLLMConfig(configId)
+    await loadLLMConfigs()
+  }
+
+  async function removeLLM(configId: string) {
+    await deleteLLMConfig(configId)
+    await loadLLMConfigs()
+  }
+
+  // ---------- 冒险流转 ----------
+
+  async function startAdventureWithProfile(worldId: string, characterId: string) {
+    isLoading.value = true
+    connectionError.value = null
+    try {
+      const res = await startNewGame({ world_id: worldId, character_id: characterId })
+      snapshot.value = res.snapshot
+      const meta = res.snapshot.world_meta
+      const playerName = res.snapshot.player?.name ?? '冒险者'
+      feed.value = [
+        {
+          id: `start-${Date.now()}`,
+          role: 'system',
+          text: `已载入剧本《${meta?.title ?? worldId}》 · 冒险者「${playerName}」启程！目标：${meta?.goal ?? ''}`,
+          timestamp: nowTime(),
+        },
+      ]
+      if (res.snapshot.current_node) {
+        feed.value.push({
+          id: `dm-start-${Date.now()}`,
+          role: 'dm',
+          text: res.snapshot.current_node.description,
+          timestamp: nowTime(),
+        })
+      }
+      activeView.value = 'play'
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  function continueAdventure() {
+    activeView.value = 'play'
+  }
+
+  function backToHome() {
+    if (isStreaming.value) return
+    activeView.value = 'home'
+  }
+
+  async function resetWorld() {
+    if (isStreaming.value) return
+    isLoading.value = true
+    connectionError.value = null
+    try {
+      const res = await resetGame()
+      snapshot.value = res.snapshot
+      feed.value = [
+        {
+          id: `reset-${Date.now()}`,
+          role: 'system',
+          text: `已重置当前剧本《${res.snapshot.world_meta?.title ?? ''}》。`,
+          timestamp: nowTime(),
+        },
+      ]
+      if (res.snapshot.current_node) {
+        feed.value.push({
+          id: `dm-reset-${Date.now()}`,
+          role: 'dm',
+          text: res.snapshot.current_node.description,
+          timestamp: nowTime(),
+        })
+      }
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '重置失败'
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  async function sendAction(userInput: string) {
+    const text = userInput.trim()
+    if (!text || isStreaming.value) return
+
+    connectionError.value = null
+    isStreaming.value = true
+
+    feed.value.push({
+      id: `p-${Date.now()}`,
+      role: 'player',
+      text,
+      timestamp: nowTime(),
+    })
+
+    const dmId = `dm-${Date.now() + 1}`
+    feed.value.push({
+      id: dmId,
+      role: 'dm',
+      text: '',
+      rolls: [],
+      stateChanges: [],
+      streaming: true,
+      timestamp: nowTime(),
+    })
+
+    const getDmItem = () => feed.value.find((item) => item.id === dmId)
+
+    try {
+      await streamAction(text, {
+        onTurnResult(payload) {
+          const item = getDmItem()
+          if (!item) return
+          item.rolls = payload.rolls ?? []
+          item.stateChanges = payload.state_changes ?? []
+          if (payload.result && typeof payload.result.error === 'string') {
+            item.ruleError = payload.result.error
+          }
+        },
+        onNarrativeDelta(delta) {
+          const item = getDmItem()
+          if (!item) return
+          item.text += delta
+        },
+        onSnapshot(newSnap) {
+          snapshot.value = newSnap
+        },
+        onDone() {
+          const item = getDmItem()
+          if (item) item.streaming = false
+        },
+        onError(message) {
+          const item = getDmItem()
+          if (item) {
+            item.streaming = false
+            item.ruleError = message
+            if (!item.text) item.text = `服务返回异常：${message}`
+          }
+        },
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '请求中断'
+      connectionError.value = msg
+      const item = getDmItem()
+      if (item) {
+        item.streaming = false
+        item.ruleError = msg
+        if (!item.text) item.text = '与地下城主（后端服务）的连接中断。'
+      }
+    } finally {
+      const item = getDmItem()
+      if (item) item.streaming = false
+      isStreaming.value = false
+    }
+  }
+
+  return {
+    activeView,
+    snapshot,
+    worlds,
+    characters,
+    llmConfigs,
+    activeLLM,
+    feed,
+    isStreaming,
+    isLoading,
+    connectionError,
+    bootstrap,
+    loadWorlds,
+    loadCharacters,
+    loadLLMConfigs,
+    saveCharacter,
+    removeCharacter,
+    saveWorld,
+    removeWorld,
+    saveLLM,
+    switchLLM,
+    removeLLM,
+    startAdventureWithProfile,
+    continueAdventure,
+    backToHome,
+    resetWorld,
+    sendAction,
+  }
+})

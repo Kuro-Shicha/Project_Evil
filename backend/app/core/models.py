@@ -73,9 +73,11 @@ class NodeType(Enum):
 
 class MapNode(BaseModel):
     # 地图节点
-    node_id: str= Field(..., description="节点唯一标识")
-    node_name: str= Field(..., description="节点名称")
-    node_type: NodeType= Field(..., description="节点类型")
-    difficulty: int= Field(..., description="节点难度修正")
-    neighbor_nodes: list[str]= Field(default_factory=list, description="相邻节点列表")
-    visited: bool= Field(default=False, description="是否已访问")
+    node_id: str = Field(..., description="节点唯一标识")
+    node_name: str = Field(..., description="节点名称")
+    node_type: NodeType = Field(..., description="节点类型")
+    description: str = Field(default="", description="节点情境与开放式描述")
+    difficulty: int = Field(..., description="节点难度修正")
+    neighbor_nodes: list[str] = Field(default_factory=list, description="相邻节点列表")
+    enemy_ids: list[str] = Field(default_factory=list, description="战斗节点绑定的敌人ID列表")
+    visited: bool = Field(default=False, description="是否已访问")
