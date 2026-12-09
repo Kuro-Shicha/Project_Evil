@@ -1,0 +1,81 @@
+from pydantic import BaseModel, ConfigDict, Field
+from enum import Enum
+
+
+class Attributes(BaseModel):
+    # 角色属性
+    strength: int= Field(ge=0, le=100)
+    dexterity: int= Field(ge=0, le=100)
+    intelligence: int= Field(ge=0, le=100)
+    fortune: int= Field(ge=0, le=100)
+    will: int= Field(ge=0, le=100)
+    tolerance: int= Field(ge=0, le=100)
+    #锁定属性，不可改变
+    model_config = ConfigDict(frozen=True)   
+
+    @classmethod
+    def from_player_allocation(cls, **allocation):
+        #初始化属性
+        base = {name: 30 for name in cls.model_fields}
+        # 校验玩家分配的属性值
+        total_points = sum(allocation.values())
+        if total_points != 60:
+            raise ValueError("分配的属性点总和必须为 60")
+        for attr, value in allocation.items():
+            if attr not in base:
+                raise ValueError(f"未知属性: {attr}")
+            if not (0 <= value <= 100):
+                raise ValueError(f"{attr} 的属性值必须在 0 到 100 之间")
+
+        # 将基础属性与分配的属性值合并
+        for attr, value in allocation.items():
+            base[attr] += value
+
+        return cls(**base)
+
+#异常状态
+class StatusEffect(BaseModel):
+    # 异常状态属性修正
+    name:str= Field(..., description="异常状态名称")
+    modifier:dict[str, int]= Field(..., description="属性修正字典，如 {'strength': -10, 'dexterity': -5}")
+    duration:int= Field(..., description="持续回合数，-1 表示永久")
+
+#实体类
+class Entity(BaseModel):
+    # 游戏实体（角色、NPC 等）
+    entity_id: str= Field(..., description="实体唯一标识")
+    name: str= Field(..., description="实体名称")
+    is_player: bool= Field(..., description="是否是自机角色")
+    attributes: Attributes= Field(..., description="实体属性")
+    hp: int= Field(..., description="生命值")
+    max_hp: int= Field(..., description="最大生命值")
+    mp: int= Field(..., description="魔法值")
+    max_mp: int= Field(..., description="最大魔法值")
+    is_alive: bool = True
+    extra_dice: list[int]= Field(default_factory=list, description="额外骰子面数列表", max_length=5)
+    status_effects: list[StatusEffect]= Field(default_factory=list, description="异常状态列表")
+
+    def get_effective_attributes(self) -> Attributes:
+        # 计算应用异常状态后的有效属性
+        effective_attrs = self.attributes.model_dump()
+        for effect in self.status_effects:
+            for attr, mod in effect.modifier.items():
+                if attr in effective_attrs:
+                    effective_attrs[attr] = max(0, min(100, effective_attrs[attr] + mod))
+        return Attributes(**effective_attrs)
+
+#地图节点
+class NodeType(Enum):
+    # 地图节点类型
+    COMBAT = "combat"
+    EVENT = "event"
+    TOWN = "town"
+
+class MapNode(BaseModel):
+    # 地图节点
+    node_id: str= Field(..., description="节点唯一标识")
+    node_name: str= Field(..., description="节点名称")
+    node_type: NodeType= Field(..., description="节点类型")
+    difficulty: int= Field(..., description="节点难度修正")
+    neighbor_nodes: list[str]= Field(default_factory=list, description="相邻节点列表")
+    visited: bool= Field(default=False, description="是否已访问")
