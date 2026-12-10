@@ -1,0 +1,110 @@
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from app.agent import simple_graph
+from app.api import chat as chat_api
+from app.database.store import GameStore
+from app.services.game_services import GameService
+
+
+def _make_env(tmp_path: Path) -> tuple[GameStore, GameService]:
+    db_path = tmp_path / "ai_test.db"
+    store = GameStore(f"sqlite:///{db_path.as_posix()}")
+    svc = GameService(store, llm_provider=None)
+    svc.init_world(world_id="dark_forest")
+    return store, svc
+
+
+def test_narrative_logs_persist_and_reset(tmp_path: Path):
+    store, _ = _make_env(tmp_path)
+
+    store.append_narrative_log("player", "环顾四周")
+    store.append_narrative_log("dm", "火炉噼啪作响。", rolls=[{"base_roll": 12}])
+    store.append_narrative_log("player", "和酒馆老板聊聊")
+    store.append_narrative_log("dm", "老汤姆压低声音指向北边。")
+
+    full = store.list_narrative_logs(limit=10)
+    assert len(full) == 4
+    assert full[0]["role"] == "player"
+    assert full[1]["rolls"] == [{"base_roll": 12}]
+
+    recent = store.list_narrative_logs(limit=2, recent_only=True)
+    assert [r["text"] for r in recent] == ["和酒馆老板聊聊", "老汤姆压低声音指向北边。"]
+
+    store.reset()
+    assert store.list_narrative_logs() == []
+
+
+def test_plan_node_retries_invalid_json_and_falls_back_to_wait(tmp_path: Path):
+    store, svc = _make_env(tmp_path)
+
+    class _FakeLLMRepair:
+        def __init__(self, responses: list[str]):
+            self._responses = iter(responses)
+
+        def invoke(self, _messages):
+            return SimpleNamespace(content=next(self._responses))
+
+    # 1. 首次输出非法 JSON，重试返回合法动作
+    llm_ok = _FakeLLMRepair(["not valid json", '{"type": "rest"}'])
+    with (
+        patch.object(simple_graph, "store", store),
+        patch.object(simple_graph, "service", svc),
+        patch.object(simple_graph, "_get_llm", return_value=llm_ok),
+    ):
+        out = simple_graph.plan_node({"user_input": "休息一下"})
+    assert out["action"] == {"type": "rest"}
+
+    # 2. 两次均非法（或不支持的动作类型）时安全降级为 wait，绝不崩溃
+    llm_bad = _FakeLLMRepair(["{bad", '{"type": "fly_to_moon"}'])
+    with (
+        patch.object(simple_graph, "store", store),
+        patch.object(simple_graph, "service", svc),
+        patch.object(simple_graph, "_get_llm", return_value=llm_bad),
+    ):
+        out2 = simple_graph.plan_node({"user_input": "随便看看"})
+    assert out2["action"] == {"type": "wait"}
+
+
+def test_compact_snapshot_omits_all_nodes(tmp_path: Path):
+    _, svc = _make_env(tmp_path)
+    snap = svc.get_snapshot()
+    assert "all_nodes" in snap
+
+    compact = simple_graph._compact_snapshot_for_narrator(snap)
+    assert "all_nodes" not in compact
+    assert compact["current_node"]["node_id"] == "node_1"
+    assert compact["player"]["name"] == "无名旅者"
+    assert compact["game_status"] == "playing"
+
+
+def test_stream_turn_persists_history_and_does_not_block_done_on_suggestions(tmp_path: Path):
+    store, svc = _make_env(tmp_path)
+
+    def _fake_stream(_inputs, stream_mode="custom"):
+        yield {
+            "type": "turn_result",
+            "action": {"type": "wait"},
+            "rolls": [],
+            "state_changes": [],
+            "result": {"action": "wait"},
+        }
+        yield {"type": "narrative_delta", "delta": "壁炉火光摇曳。"}
+
+    with (
+        patch.object(chat_api, "store", store),
+        patch.object(chat_api, "service", svc),
+        patch.object(chat_api.graph, "stream", side_effect=_fake_stream),
+        patch.object(chat_api, "generate_action_suggestions") as mock_sugg,
+    ):
+        events = list(chat_api._stream_turn("发呆"))
+
+    event_names = [e["event"] for e in events]
+    assert event_names == ["turn_result", "narrative_delta", "snapshot", "done"]
+    mock_sugg.assert_not_called()
+
+    logs = store.list_narrative_logs()
+    assert len(logs) == 2
+    assert logs[0]["role"] == "player" and logs[0]["text"] == "发呆"
+    assert logs[1]["role"] == "dm" and logs[1]["text"] == "壁炉火光摇曳。"
