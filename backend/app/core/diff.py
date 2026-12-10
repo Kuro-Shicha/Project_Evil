@@ -118,15 +118,18 @@ def diff_snapshots(before: dict[str, Any], after: dict[str, Any]) -> list[dict[s
 
 
 def extract_rolls(result: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """统一收集单次行动中触发的所有掷骰判定明细"""
+    """统一收集单次行动中触发的所有掷骰判定明细（含玩家判定、敌方反击与运气奖励骰）"""
     if not result or "error" in result:
         return []
 
     rolls: list[dict[str, Any]] = []
-    if "attack_result" in result:
+    if "attack_result" in result and isinstance(result["attack_result"], dict):
         rolls.append(result["attack_result"])
-    if "roll_result" in result:
+    if "roll_result" in result and isinstance(result["roll_result"], dict):
         rolls.append(result["roll_result"])
+    for turn in result.get("enemy_turns") or []:
+        if isinstance(turn, dict) and isinstance(turn.get("roll"), dict):
+            rolls.append(turn["roll"])
     bonus = result.get("bonus_dice_event")
     if isinstance(bonus, dict) and "luck_roll" in bonus:
         rolls.append(bonus["luck_roll"])

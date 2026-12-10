@@ -114,6 +114,55 @@ class GameStore:
         Base.metadata.drop_all(self.engine, tables=game_tables)
         Base.metadata.create_all(self.engine)
 
+    def commit_turn(
+        self,
+        *,
+        version: int,
+        action_count: int,
+        current_node_id: str,
+        entities: list[Entity] | None = None,
+        nodes: list[MapNode] | None = None,
+        events: list[tuple[int, str, dict[str, Any]]] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        """在同一 SQLite 事务中原子写入实体、节点、世界状态与事件日志，杜绝半完成状态"""
+        with Session(self.engine) as session:
+            existing = session.get(WorldStateRow, 1)
+            final_meta = meta if meta is not None else (existing.meta if existing else {})
+            for ent in entities or []:
+                session.merge(
+                    EntityRow(
+                        entity_id=ent.entity_id,
+                        is_player=ent.is_player,
+                        data=ent.model_dump(mode="json"),
+                    )
+                )
+            for node in nodes or []:
+                session.merge(
+                    MapNodeRow(
+                        node_id=node.node_id,
+                        data=node.model_dump(mode="json"),
+                    )
+                )
+            session.merge(
+                WorldStateRow(
+                    id=1,
+                    version=version,
+                    action_count=action_count,
+                    current_node_id=current_node_id,
+                    meta=final_meta,
+                )
+            )
+            for ev_version, ev_type, ev_payload in events or []:
+                session.add(
+                    GameEventRow(
+                        version=ev_version,
+                        event_type=ev_type,
+                        payload=ev_payload,
+                    )
+                )
+            session.commit()
+
     # ---------- WorldState CRUD ----------
 
     def save_world(

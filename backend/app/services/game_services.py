@@ -5,6 +5,7 @@ import uuid
 
 from app.core.dice import CheckOutcome, roll_check
 from app.core.item_generator import generate_items_via_llm
+from app.core.map_generator import generate_layered_map_skeleton
 from app.core.models import (
     Attributes,
     Entity,
@@ -16,6 +17,11 @@ from app.core.models import (
     NodeType,
     PlacedItem,
     StatusEffect,
+)
+from app.core.node_renderer import (
+    fallback_node_description,
+    fallback_node_name,
+    render_node_content_via_llm,
 )
 from app.core.world_loader import load_world_template
 from app.database.store import GameStore
@@ -109,38 +115,42 @@ class GameService:
             inventory=InventoryGrid(cols=6, rows=5, items=[], pending_loot=[]),
         )
 
+        # 开局算法确定性生成分层随机地图骨架（未访问节点保持迷雾，踏入时再由 LLM 懒渲染）
+        skeleton_nodes, cloned_enemies, start_node_id = generate_layered_map_skeleton(
+            preset_enemies=tpl.enemies,
+            num_layers=5,
+        )
+        world_meta = {
+            "world_id": tpl.world_id,
+            "title": tpl.title,
+            "genre": tpl.genre,
+            "background_prompt": tpl.background_prompt,
+            "goal": tpl.goal,
+        }
+
         self.store.reset()
         start_node_copy: MapNode | None = None
-        for node in tpl.nodes:
-            is_start = node.node_id == tpl.start_node_id
-            node_copy = node.model_copy(
-                update={
-                    "visited": is_start,
-                    "event_resolved": False,
-                    "active_event": None,
-                }
-            )
-            self.store.save_node(node_copy)
-            if is_start:
-                start_node_copy = node_copy
-        for enemy in tpl.enemies:
+        for node in skeleton_nodes:
+            self.store.save_node(node)
+            if node.node_id == start_node_id:
+                start_node_copy = node
+        for enemy in cloned_enemies:
             self.store.save_entity(enemy)
         self.store.save_entity(player)
         self.store.save_world(
             version=0,
             action_count=0,
-            current_node_id=tpl.start_node_id,
-            meta={
-                "world_id": tpl.world_id,
-                "title": tpl.title,
-                "genre": tpl.genre,
-                "background_prompt": tpl.background_prompt,
-                "goal": tpl.goal,
-            },
+            current_node_id=start_node_id,
+            meta=world_meta,
         )
-        # 到达起点节点时同样随机触发且仅触发一次随机事件
+        # 到达起点节点时触发唯一随机事件并懒渲染起点地名与风貌
         if start_node_copy is not None:
-            self._trigger_node_event(start_node_copy, genre=tpl.genre)
+            self._trigger_node_event(
+                start_node_copy,
+                genre=tpl.genre,
+                world_meta=world_meta,
+                prev_node_name=None,
+            )
         return self.get_snapshot()
 
     def init_demo_world(self) -> dict:
@@ -181,22 +191,34 @@ class GameService:
         self.store.save_entity(enemy)
         return enemy
 
-    def _trigger_node_event(self, node: MapNode, genre: str = "暗黑奇幻") -> NodeEvent | None:
+    def _trigger_node_event(
+        self,
+        node: MapNode,
+        genre: str = "暗黑奇幻",
+        world_meta: dict[str, Any] | None = None,
+        prev_node_name: str | None = None,
+    ) -> NodeEvent | None:
         """
-        每到一个节点随机触发且仅触发一次随机事件：
-        - 节点类型（town / event / combat）仅决定各类事件的生成概率
+        每到一个节点随机触发且仅触发一次随机事件，并对未渲染节点进行按需 LLM 懒渲染：
+        - 节点类型（town / event / combat）仅决定各类事件的生成概率（终局首领节点固定为战斗）
+        - 首次踏入时按需调用 LLM 渲染地名、环境风貌与事件细节，失败自动降级本地模板
         - 若该节点已经触发过事件，则不再重复触发
         """
         if node.active_event is not None or node.event_resolved:
             return None
 
-        weights_map = NODE_EVENT_WEIGHTS.get(node.node_type, NODE_EVENT_WEIGHTS[NodeType.EVENT])
-        event_types = list(weights_map.keys())
-        weights = list(weights_map.values())
-        chosen_type = random.choices(event_types, weights=weights, k=1)[0]
+        if node.is_boss_node:
+            chosen_type = EventType.COMBAT
+        else:
+            weights_map = NODE_EVENT_WEIGHTS.get(node.node_type, NODE_EVENT_WEIGHTS[NodeType.EVENT])
+            event_types = list(weights_map.keys())
+            weights = list(weights_map.values())
+            chosen_type = random.choices(event_types, weights=weights, k=1)[0]
 
         all_entities = {e.entity_id: e for e in self.store.list_entities()}
         title, desc = random.choice(RANDOM_EVENT_TEMPLATES[chosen_type])
+        spawned_enemy: Entity | None = None
+        existing_enemy_names: list[str] = []
 
         if chosen_type == EventType.COMBAT:
             alive_preset = [
@@ -204,15 +226,49 @@ class GameService:
             ]
             if alive_preset:
                 node.enemy_ids = alive_preset
-                enemy_names = "、".join(all_entities[eid].name for eid in alive_preset)
+                existing_enemy_names = [all_entities[eid].name for eid in alive_preset]
             else:
-                spawned = self._spawn_random_enemy(node, genre=genre)
-                node.enemy_ids = [spawned.entity_id]
-                enemy_names = spawned.name
-            desc = f"{desc}（遭遇敌人：{enemy_names}）"
+                spawned_enemy = self._spawn_random_enemy(node, genre=genre)
+                node.enemy_ids = [spawned_enemy.entity_id]
+                existing_enemy_names = [spawned_enemy.name]
         else:
             # 非战斗事件时清空节点上的敌人绑定，避免误判为战斗锁定
             node.enemy_ids = []
+
+        # 首次抵达未生成内容的骨架节点时，由 LLM 懒渲染具体地名、环境描写与事件文案
+        if not node.content_generated:
+            rendered: dict[str, str] = {}
+            if self.llm_provider is not None:
+                try:
+                    llm = self.llm_provider()
+                    rendered = render_node_content_via_llm(
+                        llm,
+                        world_meta=world_meta or {"genre": genre},
+                        node=node,
+                        event_type=chosen_type,
+                        prev_node_name=prev_node_name,
+                        existing_enemy_names=existing_enemy_names,
+                        need_enemy_name=spawned_enemy is not None,
+                    )
+                except Exception:
+                    rendered = {}
+
+            node.node_name = rendered.get("node_name") or fallback_node_name(node, genre)
+            node.description = rendered.get("node_description") or fallback_node_description(node, genre)
+            if rendered.get("event_title"):
+                title = rendered["event_title"]
+            if rendered.get("event_description"):
+                desc = rendered["event_description"]
+            if spawned_enemy is not None and rendered.get("enemy_name"):
+                spawned_enemy.name = rendered["enemy_name"]
+                self.store.save_entity(spawned_enemy)
+                existing_enemy_names = [spawned_enemy.name]
+            node.content_generated = True
+
+        if chosen_type == EventType.COMBAT and existing_enemy_names:
+            enemy_names_str = "、".join(existing_enemy_names)
+            if enemy_names_str not in desc:
+                desc = f"{desc}（遭遇敌人：{enemy_names_str}）"
 
         evt = NodeEvent(
             event_id=f"evt_{uuid.uuid4().hex[:8]}",
@@ -273,6 +329,8 @@ class GameService:
                             "node_id": nid,
                             "node_name": all_nodes[nid].node_name,
                             "node_type": all_nodes[nid].node_type.value,
+                            "visited": all_nodes[nid].visited,
+                            "is_boss_node": all_nodes[nid].is_boss_node,
                         }
                     )
             for eid in current_node.enemy_ids:
@@ -289,6 +347,9 @@ class GameService:
                 "visited": n.visited,
                 "event_resolved": n.event_resolved,
                 "active_event_type": n.active_event.event_type.value if n.active_event else None,
+                "layer": n.layer,
+                "is_boss_node": n.is_boss_node,
+                "content_generated": n.content_generated,
             }
             for n in all_nodes.values()
         ]
@@ -341,9 +402,15 @@ class GameService:
 
         self.store.save_node(target_node)
 
-        # 4. 到达节点时，按节点类型概率随机触发且仅触发一次随机事件
-        genre = (world.get("meta") or {}).get("genre", "暗黑奇幻")
-        triggered_event = self._trigger_node_event(target_node, genre=genre)
+        # 4. 到达节点时，按节点类型概率随机触发且仅触发一次随机事件（未渲染节点同步由 LLM 懒渲染）
+        world_meta = world.get("meta") or {}
+        genre = world_meta.get("genre", "暗黑奇幻")
+        triggered_event = self._trigger_node_event(
+            target_node,
+            genre=genre,
+            world_meta=world_meta,
+            prev_node_name=current_node.node_name,
+        )
 
         self.store.save_world(
             version=new_version,
@@ -441,19 +508,12 @@ class GameService:
         player.mp = player.max_mp
         player.status_effects = []
 
-        # 休整完成后标记当前节点事件结束，解锁移动
+        # 休整完成后标记当前节点事件结束，解锁移动（单事务原子提交）
         evt.resolved = True
         current_node.active_event = evt
         current_node.event_resolved = True
-        self.store.save_node(current_node)
 
         new_version = world["version"] + 1
-        self.store.save_entity(player)
-        self.store.save_world(
-            version=new_version,
-            action_count=world["action_count"],
-            current_node_id=world["current_node_id"],
-        )
         payload = {
             "player_id": player.entity_id,
             "healed_hp": healed_hp,
@@ -462,8 +522,93 @@ class GameService:
             "hp": player.hp,
             "mp": player.mp,
         }
-        self.store.append_event(version=new_version, event_type="town_rest", payload=payload)
+        self.store.commit_turn(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+            entities=[player],
+            nodes=[current_node],
+            events=[(new_version, "town_rest", payload)],
+        )
         return {"version": new_version, **payload}
+
+    def _resolve_enemy_attack(
+        self, enemy: Entity, player: Entity, difficulty: int
+    ) -> dict[str, Any]:
+        """单个存活敌人的确定性反击回合"""
+        eff = enemy.get_effective_attributes()
+        offensive = {
+            "strength": eff.strength,
+            "dexterity": eff.dexterity,
+            "intelligence": eff.intelligence,
+        }
+        best_attr = max(offensive, key=lambda k: offensive[k])
+        atk_stat = offensive[best_attr]
+        player_tol = player.get_effective_attributes().tolerance
+
+        res = roll_check(
+            atk_stat,
+            extra_dice=enemy.extra_dice,
+            difficulty=difficulty,
+        )
+        outcome = res["outcome"]
+
+        base_damage = max(6, atk_stat // 2 - player_tol // 4)
+        damage = 0
+        backlash = 0
+        if outcome == CheckOutcome.CRITICAL_SUCCESS:
+            damage = base_damage + 8
+        elif outcome == CheckOutcome.SUCCESS:
+            damage = base_damage
+        elif outcome == CheckOutcome.HARD_SUCCESS:
+            damage = max(1, base_damage - 4)
+        elif outcome == CheckOutcome.CRITICAL_FAILURE:
+            backlash = 4
+            enemy.hp = max(0, enemy.hp - backlash)
+            if enemy.hp == 0:
+                enemy.is_alive = False
+
+        if damage > 0:
+            player.hp = max(0, player.hp - damage)
+            if player.hp == 0:
+                player.is_alive = False
+
+        return {
+            "attacker_id": enemy.entity_id,
+            "attacker_name": enemy.name,
+            "defender_id": player.entity_id,
+            "attr_name": best_attr,
+            "roll": {
+                **res,
+                "actor_name": enemy.name,
+                "attr_name": best_attr,
+                "outcome": outcome.value,
+            },
+            "damage": damage,
+            "backlash_damage": backlash,
+            "player_hp": player.hp,
+            "player_is_alive": player.is_alive,
+            "enemy_hp": enemy.hp,
+            "enemy_is_alive": enemy.is_alive,
+        }
+
+    def _run_enemy_phase(
+        self, enemies: list[Entity], player: Entity, difficulty: int
+    ) -> list[dict[str, Any]]:
+        """按有效敏捷从高到低依次执行存活敌人的攻击回合"""
+        turns: list[dict[str, Any]] = []
+        ordered = sorted(
+            enemies,
+            key=lambda e: e.get_effective_attributes().dexterity,
+            reverse=True,
+        )
+        for enemy in ordered:
+            if not player.is_alive:
+                break
+            if not enemy.is_alive:
+                continue
+            turns.append(self._resolve_enemy_attack(enemy, player, difficulty))
+        return turns
 
     def attribute_check(
         self,
@@ -472,11 +617,11 @@ class GameService:
         player_id: str = "player_1",
         intent_summary: str = "",
     ) -> dict:
-        """万能自由检定原语：接住玩家在任意场景下的自由创意行动"""
+        """自由属性检定原语：严格参数校验、区分成败后果、战斗中受敌方回合制衡并单事务落库"""
         if attr_name not in VALID_ATTRS:
-            raise ValueError(f"不支持的属性名: {attr_name}，可选: {VALID_ATTRS}")
+            raise ValueError(f"不支持的属性名: {attr_name}，可选: {', '.join(VALID_ATTRS)}")
         if risk_level not in RISK_HP_PENALTY:
-            risk_level = "medium"
+            raise ValueError(f"不支持的风险等级: {risk_level}，可选: low / medium / high")
 
         world = self.store.get_world()
         if world is None:
@@ -493,6 +638,9 @@ class GameService:
         if current_node.event_resolved or evt is None:
             raise ValueError(f"【{current_node.node_name}】的随机事件已经结束，不会重复触发，请前往其他区域")
 
+        is_combat = evt.event_type == EventType.COMBAT
+        is_encounter = evt.event_type == EventType.ENCOUNTER
+
         effective_attrs = player.get_effective_attributes()
         attr_value = getattr(effective_attrs, attr_name)
         roll_res = roll_check(
@@ -501,22 +649,31 @@ class GameService:
             difficulty=current_node.difficulty,
         )
         outcome = roll_res["outcome"]
+        is_success = outcome in (
+            CheckOutcome.CRITICAL_SUCCESS,
+            CheckOutcome.SUCCESS,
+            CheckOutcome.HARD_SUCCESS,
+        )
 
         hp_delta = 0
         added_status = None
         if outcome == CheckOutcome.CRITICAL_SUCCESS:
-            # 大成功：振奋恢复少量体力
-            hp_delta = min(5, player.max_hp - player.hp)
-            player.hp += hp_delta
+            # 战斗中禁止通过自由检定大成功反复刷回血
+            if not is_combat:
+                hp_delta = min(5, player.max_hp - player.hp)
+                player.hp += hp_delta
         elif outcome == CheckOutcome.FAILURE:
             loss = RISK_HP_PENALTY[risk_level]["failure"]
+            # 遭遇事件失败必然付出实际代价（低风险至少扣 4 HP），防止零成本无限试错
+            if is_encounter and loss == 0:
+                loss = 4
             hp_delta = -loss
             player.hp = max(0, player.hp - loss)
         elif outcome == CheckOutcome.CRITICAL_FAILURE:
             loss = RISK_HP_PENALTY[risk_level]["critical_failure"]
             hp_delta = -loss
             player.hp = max(0, player.hp - loss)
-            if risk_level == "high":
+            if is_encounter or risk_level == "high":
                 effect = StatusEffect(name="轻伤", modifier={attr_name: -10}, duration=3)
                 player.status_effects.append(effect)
                 added_status = effect.name
@@ -524,41 +681,49 @@ class GameService:
         if player.hp == 0:
             player.is_alive = False
 
-        # 在遭遇/休整事件中完成本次判定后，标记事件已结束并解锁移动；成功时由 LLM 动态生成道具并落库
+        # 战斗事件中执行自由检定同样消耗回合，触发存活敌人的反击回合
+        entities_to_save: list[Entity] = [player]
+        enemy_turns: list[dict[str, Any]] = []
+        if is_combat and player.is_alive:
+            node_enemies = [
+                e
+                for eid in current_node.enemy_ids
+                if (e := self.store.get_entity(eid)) is not None
+            ]
+            alive_enemies = [e for e in node_enemies if e.is_alive]
+            enemy_turns = self._run_enemy_phase(alive_enemies, player, current_node.difficulty)
+            entities_to_save.extend(node_enemies)
+            if node_enemies and all(not e.is_alive for e in node_enemies):
+                evt.resolved = True
+                current_node.active_event = evt
+                current_node.event_resolved = True
+
+        # 遭遇/休整事件：仅检定成功时才结束事件并解锁移动；失败则保持事件未结束
         dropped_loot: list[dict] = []
-        if evt.event_type in (EventType.ENCOUNTER, EventType.REST) and not current_node.event_resolved:
+        loot_error: str | None = None
+        event_resolved_now = False
+        if evt.event_type in (EventType.ENCOUNTER, EventType.REST) and is_success:
             evt.resolved = True
             current_node.active_event = evt
             current_node.event_resolved = True
-            self.store.save_node(current_node)
-            loot_count = 0
-            if outcome == CheckOutcome.CRITICAL_SUCCESS:
-                loot_count = 2
-            elif outcome in (CheckOutcome.SUCCESS, CheckOutcome.HARD_SUCCESS):
-                loot_count = 1
+            event_resolved_now = True
 
-            if loot_count > 0:
-                context_desc = (
-                    f"玩家在【{current_node.node_name}】({evt.title}: {evt.description})中"
-                    f"执行了「{intent_summary or attr_name + '检定'}」，结果：{outcome.value}"
-                )
-                new_items = self._generate_and_persist_loot(
-                    world=world,
-                    fortune_value=effective_attrs.fortune,
-                    count=loot_count,
-                    context=context_desc,
-                )
+            loot_count = 2 if outcome == CheckOutcome.CRITICAL_SUCCESS else 1
+            context_desc = (
+                f"玩家在【{current_node.node_name}】({evt.title}: {evt.description})中"
+                f"执行了「{intent_summary or attr_name + '检定'}」，结果：{outcome.value}"
+            )
+            new_items, loot_error = self._safe_generate_loot(
+                world=world,
+                fortune_value=effective_attrs.fortune,
+                count=loot_count,
+                context=context_desc,
+            )
+            if new_items:
                 player.inventory.pending_loot.extend(new_items)
                 dropped_loot = [i.model_dump(mode="json") for i in new_items]
 
         new_version = world["version"] + 1
-        self.store.save_entity(player)
-        self.store.save_world(
-            version=new_version,
-            action_count=world["action_count"],
-            current_node_id=world["current_node_id"],
-        )
-
         payload = {
             "player_id": player.entity_id,
             "node_id": current_node.node_id,
@@ -566,14 +731,31 @@ class GameService:
             "attr_name": attr_name,
             "risk_level": risk_level,
             "intent_summary": intent_summary,
-            "roll_result": {**roll_res, "attr_name": attr_name, "outcome": outcome.value},
+            "roll_result": {
+                **roll_res,
+                "actor_name": player.name,
+                "attr_name": attr_name,
+                "outcome": outcome.value,
+            },
             "hp_delta": hp_delta,
             "added_status": added_status,
+            "event_resolved": current_node.event_resolved,
+            "event_resolved_now": event_resolved_now,
+            "enemy_turns": enemy_turns,
             "dropped_loot": dropped_loot,
+            "loot_error": loot_error,
             "player_hp": player.hp,
             "player_is_alive": player.is_alive,
         }
-        self.store.append_event(version=new_version, event_type="attribute_check", payload=payload)
+        # 单事务原子提交：避免 LLM 异常或中断留下半完成状态
+        self.store.commit_turn(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+            entities=entities_to_save,
+            nodes=[current_node],
+            events=[(new_version, "attribute_check", payload)],
+        )
         return {"version": new_version, **payload}
 
     def attack(
@@ -582,9 +764,9 @@ class GameService:
         defender_id: str,
         attr_name: str = "strength",
     ) -> dict:
-        """战斗节点专属动作：支持用力量平砍、智力法术、敏捷偷袭等不同属性进攻"""
+        """完整战斗回合：敏捷先攻判定 + 玩家攻击 + 存活敌人轮流反击 + 单事务原子提交"""
         if attr_name not in VALID_ATTRS:
-            attr_name = "strength"
+            raise ValueError(f"不支持的攻击属性: {attr_name}，可选: {', '.join(VALID_ATTRS)}")
 
         world = self.store.get_world()
         if world is None:
@@ -592,118 +774,168 @@ class GameService:
 
         current_node = self.store.get_node(world["current_node_id"])
         attacker = self.store.get_entity(attacker_id)
-        defender = self.store.get_entity(defender_id)
-
-        if attacker is None or defender is None or current_node is None:
-            raise ValueError("攻击者、目标或当前节点不存在")
+        if attacker is None or current_node is None:
+            raise ValueError("攻击者或当前节点不存在")
 
         # 强校验：只能在当前节点触发了进行中的战斗事件时攻击该节点敌人
         evt = current_node.active_event
         if evt is None or evt.event_type != EventType.COMBAT or current_node.event_resolved:
             raise ValueError(f"当前位于【{current_node.node_name}】，当前没有进行中的战斗事件")
-        if defender.entity_id not in current_node.enemy_ids:
-            raise ValueError(f"{defender.name}不在当前节点【{current_node.node_name}】中，无法攻击")
+        if defender_id not in current_node.enemy_ids:
+            raise ValueError(f"目标敌人不在当前节点【{current_node.node_name}】中，无法攻击")
 
-        # 判断双方是否存活（守住不变量 1：死人不可再被交互/攻击）
+        # 加载当前节点所有敌人，保证同一回合内实体对象引用一致
+        node_enemy_map: dict[str, Entity] = {}
+        for eid in current_node.enemy_ids:
+            ent = self.store.get_entity(eid)
+            if ent is not None:
+                node_enemy_map[eid] = ent
+
+        defender = node_enemy_map.get(defender_id)
+        if defender is None:
+            raise ValueError("目标敌人不存在")
+
+        # 判断双方是否存活（守住不变量：死人不可再被交互/攻击）
         if not attacker.is_alive:
             raise ValueError(f"{attacker.name}已死亡，无法攻击")
         if not defender.is_alive:
             raise ValueError(f"{defender.name}已死亡，无法再次攻击")
 
-        atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
-        tolerance = defender.get_effective_attributes().tolerance
-        attack_result = roll_check(
-            atk_stat,
-            extra_dice=attacker.extra_dice,
-            difficulty=current_node.difficulty,
-        )
-        outcome = attack_result["outcome"]
+        alive_before = [e for e in node_enemy_map.values() if e.is_alive]
+        player_dex = attacker.get_effective_attributes().dexterity
 
-        base_damage = max(8, atk_stat // 2 - tolerance // 4)
+        # 1. 敏捷先攻分组：有效敏捷高于玩家的敌人先手，其余敌人在玩家行动后反击
+        faster_enemies = [
+            e for e in alive_before if e.get_effective_attributes().dexterity > player_dex
+        ]
+        slower_enemies = [
+            e for e in alive_before if e.get_effective_attributes().dexterity <= player_dex
+        ]
+        initiative_order = (
+            [e.name for e in sorted(faster_enemies, key=lambda x: x.get_effective_attributes().dexterity, reverse=True)]
+            + [attacker.name]
+            + [e.name for e in sorted(slower_enemies, key=lambda x: x.get_effective_attributes().dexterity, reverse=True)]
+        )
+
+        pre_enemy_turns = self._run_enemy_phase(faster_enemies, attacker, current_node.difficulty)
+
+        # 2. 玩家攻击阶段（若未在敌人先手攻击中阵亡，且目标未因大失败反伤倒下）
+        serializable_roll: dict[str, Any] | None = None
         damage = 0
         backlash_damage = 0
+        player_acted = False
+        if attacker.is_alive and defender.is_alive:
+            player_acted = True
+            atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
+            tolerance = defender.get_effective_attributes().tolerance
+            attack_result = roll_check(
+                atk_stat,
+                extra_dice=attacker.extra_dice,
+                difficulty=current_node.difficulty,
+            )
+            outcome = attack_result["outcome"]
+            serializable_roll = {
+                **attack_result,
+                "actor_name": attacker.name,
+                "attr_name": attr_name,
+                "outcome": outcome.value,
+            }
 
-        if outcome == CheckOutcome.CRITICAL_SUCCESS:
-            damage = base_damage + 10
-        elif outcome == CheckOutcome.SUCCESS:
-            damage = base_damage
-        elif outcome == CheckOutcome.HARD_SUCCESS:
-            damage = max(1, base_damage - 5)
-        elif outcome == CheckOutcome.CRITICAL_FAILURE:
-            backlash_damage = 5
-            attacker.hp = max(0, attacker.hp - backlash_damage)
-            if attacker.hp == 0:
-                attacker.is_alive = False
+            base_damage = max(8, atk_stat // 2 - tolerance // 4)
+            if outcome == CheckOutcome.CRITICAL_SUCCESS:
+                damage = base_damage + 10
+            elif outcome == CheckOutcome.SUCCESS:
+                damage = base_damage
+            elif outcome == CheckOutcome.HARD_SUCCESS:
+                damage = max(1, base_damage - 5)
+            elif outcome == CheckOutcome.CRITICAL_FAILURE:
+                backlash_damage = 5
+                attacker.hp = max(0, attacker.hp - backlash_damage)
+                if attacker.hp == 0:
+                    attacker.is_alive = False
 
-        if damage > 0:
-            defender.hp = max(0, defender.hp - damage)
-            if defender.hp == 0:
-                defender.is_alive = False
+            if damage > 0:
+                defender.hp = max(0, defender.hp - damage)
+                if defender.hp == 0:
+                    defender.is_alive = False
+
+        # 3. 后手存活敌人反击阶段
+        post_enemy_turns = (
+            self._run_enemy_phase(slower_enemies, attacker, current_node.difficulty)
+            if attacker.is_alive
+            else []
+        )
+        enemy_turns = pre_enemy_turns + post_enemy_turns
+
+        # 4. 结算本回合阵亡敌人与战利品（先容错生成战利品，再统一原子提交）
+        newly_killed = [
+            e for e in alive_before if not e.is_alive
+        ]
+        dropped_loot: list[dict] = []
+        loot_error: str | None = None
+        if newly_killed and attacker.is_player:
+            fortune_val = attacker.get_effective_attributes().fortune
+            killed_names = "、".join(e.name for e in newly_killed)
+            context_desc = f"玩家在【{current_node.node_name}】击败了敌人「{killed_names}」"
+            loot_items, loot_error = self._safe_generate_loot(
+                world=world,
+                fortune_value=fortune_val,
+                count=2 * len(newly_killed),
+                context=context_desc,
+            )
+            if loot_items:
+                attacker.inventory.pending_loot.extend(loot_items)
+                dropped_loot = [i.model_dump(mode="json") for i in loot_items]
+
+        all_dead = all(not e.is_alive for e in node_enemy_map.values())
+        if all_dead and not current_node.event_resolved:
+            evt.resolved = True
+            current_node.active_event = evt
+            current_node.event_resolved = True
 
         new_version = world["version"] + 1
-        self.store.save_entity(attacker)
-        self.store.save_entity(defender)
-        self.store.save_world(
-            version=new_version,
-            action_count=world["action_count"],
-            current_node_id=world["current_node_id"],
-        )
-
-        serializable_roll = {**attack_result, "attr_name": attr_name, "outcome": outcome.value}
-        event_payload = {
+        event_payload: dict[str, Any] = {
             "attacker_id": attacker.entity_id,
             "defender_id": defender.entity_id,
             "defender_name": defender.name,
             "attr_name": attr_name,
-            "attack_result": serializable_roll,
+            "initiative_order": initiative_order,
+            "player_acted": player_acted,
             "damage": damage,
             "backlash_damage": backlash_damage,
+            "enemy_turns": enemy_turns,
+            "dropped_loot": dropped_loot,
+            "loot_error": loot_error,
             "attacker_hp": attacker.hp,
+            "attacker_is_alive": attacker.is_alive,
             "defender_hp": defender.hp,
             "defender_is_alive": defender.is_alive,
+            "combat_ended": current_node.event_resolved,
         }
-        self.store.append_event(version=new_version, event_type="attack", payload=event_payload)
+        if serializable_roll is not None:
+            event_payload["attack_result"] = serializable_roll
 
-        if not defender.is_alive:
-            # 击杀敌人由 LLM 动态生成 2 件贴合当前世界观的战利品并存入数据库
-            if attacker.is_player:
-                fortune_val = attacker.get_effective_attributes().fortune
-                context_desc = (
-                    f"玩家在【{current_node.node_name}】击败了敌人「{defender.name}」"
-                )
-                loot_items = self._generate_and_persist_loot(
-                    world=world,
-                    fortune_value=fortune_val,
-                    count=2,
-                    context=context_desc,
-                )
-                attacker.inventory.pending_loot.extend(loot_items)
-                self.store.save_entity(attacker)
-
-            # 检查当前战斗节点是否已击败全部敌人，全部击败则解锁移动
-            all_entities = {e.entity_id: e for e in self.store.list_entities()}
-            all_dead = all(
-                (eid not in all_entities) or (not all_entities[eid].is_alive)
-                for eid in current_node.enemy_ids
-            )
-            if all_dead and not current_node.event_resolved:
-                if current_node.active_event is not None:
-                    current_node.active_event.resolved = True
-                current_node.event_resolved = True
-                self.store.save_node(current_node)
-
+        events_to_append: list[tuple[int, str, dict[str, Any]]] = [
+            (new_version, "attack", event_payload)
+        ]
+        for dead_enemy in newly_killed:
             new_version += 1
-            self.store.save_world(
-                version=new_version,
-                action_count=world["action_count"],
-                current_node_id=world["current_node_id"],
-            )
-            self.store.append_event(
-                version=new_version,
-                event_type="entity_died",
-                payload={"entity_id": defender.entity_id, "killed_by": attacker.entity_id},
+            events_to_append.append(
+                (
+                    new_version,
+                    "entity_died",
+                    {"entity_id": dead_enemy.entity_id, "killed_by": attacker.entity_id},
+                )
             )
 
+        self.store.commit_turn(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+            entities=[attacker, *node_enemy_map.values()],
+            nodes=[current_node],
+            events=events_to_append,
+        )
         return {"version": new_version, **event_payload}
 
     # ==================== 二维格子物品栏 ====================
@@ -909,6 +1141,25 @@ class GameService:
             weights=[common_weight, rare_weight, epic_weight],
             k=count,
         )
+
+    def _safe_generate_loot(
+        self,
+        world: dict[str, Any],
+        fortune_value: int,
+        count: int,
+        context: str,
+    ) -> tuple[list[Item], str | None]:
+        """容错调用 LLM 生成战利品：失败时安全降级为空列表，不阻断核心确定性事务"""
+        try:
+            items = self._generate_and_persist_loot(
+                world=world,
+                fortune_value=fortune_value,
+                count=count,
+                context=context,
+            )
+            return items, None
+        except Exception as err:
+            return [], f"战利品生成失败（已安全跳过）：{err}"
 
     def _generate_and_persist_loot(
         self,

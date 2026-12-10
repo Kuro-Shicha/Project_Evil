@@ -141,3 +141,6 @@ class MapNode(BaseModel):
     visited: bool = Field(default=False, description="是否已访问")
     event_resolved: bool = Field(default=False, description="该节点随机事件是否已结束")
     active_event: NodeEvent | None = Field(default=None, description="当前节点触发的随机事件")
+    layer: int = Field(default=0, description="分层地图所在层数（0 为起点，末层为终局）")
+    is_boss_node: bool = Field(default=False, description="是否为终局首领节点")
+    content_generated: bool = Field(default=True, description="节点名称与风貌是否已懒渲染生成")

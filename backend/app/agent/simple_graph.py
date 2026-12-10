@@ -32,7 +32,7 @@ PLANNER_PROMPT = """你是一个 TRPG 规则路由助手（DM 裁判）。
 请根据【当前节点、当前触发的随机事件(active_event)、是否已结束(event_resolved)、相邻节点、存活敌人】和【玩家自由输入】，把玩家的行动映射到以下 5 种原子动作之一，并输出严格 JSON（不要加 markdown 代码块）：
 
 规则说明：节点类型只影响随机事件生成概率，当前可执行什么动作完全取决于 current_node.active_event（事件类型：combat / encounter / rest）与 event_resolved 状态：
-1. 移动场景（仅当 event_resolved 为 true 时才能离开当前节点）：
+1. 移动场景（仅当 event_resolved 为 true 时才能离开当前节点；target 必须严格取自 neighbors 中的 node_id，未探索节点可能名为“未知区域 1A”等）：
    {"type": "move", "target": "目标node_id"}
 2. 战斗攻击（仅当 active_event.event_type 为 "combat"、event_resolved 为 false 且有存活敌人时）：
    {"type": "attack", "target": "敌人entity_id", "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance"}
@@ -57,6 +57,7 @@ NARRATOR_PROMPT = """你是 TRPG 主持人，负责根据【真实执行结果�
    - 禁止“不仅……而且……”“然而”“与此同时”“值得注意的是”等论文/翻译腔连接词；
    - 禁止在结尾向玩家反问（如“你接下来打算怎么办？”）、禁止总结升华、禁止列选项。
 4. 交代完本回合的直接后果就干脆结束。
+5.在叙事中，绝对不要出现“敏捷检定94，大失败。生命52→37”这样的数值描述，数值只在 rolls 中体现，叙事中只写动作结果和环境反馈。
 """
 
 SUGGESTION_PROMPT = """根据【当前世界观、节点状态、当前随机事件(active_event)、是否允许移动(can_move)、相邻节点、存活敌人、背包物品与最近叙事】，给出 3 条不同思路的玩家参考行动。
@@ -266,29 +267,41 @@ def plan_node(state: GameState) -> dict:
 
 
 def execute_node(state: GameState) -> dict:
-    """调用 GameService 执行确定性裁决，并自动产出统一的 rolls 与 state_changes"""
-    action = state.get("action") or {"type": "wait"}
-    action_type = action.get("type", "wait")
+    """调用 GameService 执行确定性裁决，严格校验动作类型，并自动产出统一的 rolls 与 state_changes"""
+    action = state.get("action")
+    if not isinstance(action, dict):
+        action = {"type": "invalid"}
+    action_type = action.get("type")
     before = service.get_snapshot()
     result = None
 
     try:
         if action_type == "move":
-            result = service.move_to(action["target"])
+            target = action.get("target")
+            if not target or not isinstance(target, str):
+                raise ValueError("移动动作缺少有效的目标节点 ID")
+            result = service.move_to(target)
         elif action_type == "attack":
+            target = action.get("target")
+            if not target or not isinstance(target, str):
+                raise ValueError("攻击动作缺少有效的目标敌人 ID")
             result = service.attack(
                 "player_1",
-                action.get("target", "enemy_1"),
-                attr_name=action.get("attr_name", "strength"),
+                target,
+                attr_name=str(action.get("attr_name", "strength")),
             )
         elif action_type == "attribute_check":
             result = service.attribute_check(
-                attr_name=action.get("attr_name", "fortune"),
-                risk_level=action.get("risk_level", "medium"),
-                intent_summary=action.get("intent_summary", state.get("user_input", "")),
+                attr_name=str(action.get("attr_name", "fortune")),
+                risk_level=str(action.get("risk_level", "medium")),
+                intent_summary=str(action.get("intent_summary", state.get("user_input", ""))),
             )
         elif action_type == "rest":
             result = service.town_rest("player_1")
+        elif action_type == "wait":
+            result = {"action": "wait"}
+        else:
+            raise ValueError(f"无法识别的动作类型: {action_type!r}，仅支持 move / attack / attribute_check / rest / wait")
     except ValueError as e:
         after = service.get_snapshot()
         err_result = {"error": str(e)}
@@ -347,7 +360,7 @@ def narrate_node(state: GameState) -> dict:
         f"【当前世界观背景】({world_meta.get('genre', '暗黑奇幻')} · {world_meta.get('title', '')})\n"
         f"{world_meta.get('background_prompt', '')}\n"
         f"【本局游戏目标】{world_meta.get('goal', '')}\n"
-        f"【节点事件说明】若本回合 result 中包含 triggered_event，请顺带交代玩家抵达新节点后触发的该随机事件；若事件已结束(event_resolved=true)，可明确已扫清障碍可以离开。"
+        f"【节点事件说明】若本回合 result 中包含 triggered_event，请顺带交代玩家抵达新节点后触发的该随机事件；若 result 中包含 enemy_turns，请如实写出敌方先手或反击造成的伤害；若遭遇事件检定失败且 event_resolved 为 false，请说明障碍尚未解除、仍需继续应对；若 event_resolved 为 true，可明确已扫清障碍可以离开。"
     )
     payload = {
         "user_input": state.get("user_input"),
