@@ -70,36 +70,56 @@ RISK_HP_PENALTY = {
 class EventMixin:
     """节点随机事件准备、自由属性检定、休整、奖励骰与 NPC 对话模块"""
 
-    def _build_random_enemy(self, node: MapNode, genre: str) -> Entity:
-        """当非战斗节点或无预设敌人的节点随机触发战斗事件时，构造一个匹配难度的敌人（不直接落库）"""
+    def _build_random_enemy(
+        self, node: MapNode, genre: str, enemy_strength: float = 1.0
+    ) -> Entity:
+        """动态构造匹配节点难度与敌人强度倍率的普通敌人或终局首领（名称可再由 LLM 渲染）"""
         is_cyber = "赛博" in genre
-        names = (
-            ["失控巡逻机", "义体劫匪", "黑市雇佣兵"]
-            if is_cyber
-            else ["游荡劫匪", "潜伏暗影兽", "腐化哨兵"]
-        )
-        name = random.choice(names)
-        diff = max(0, node.difficulty)
-        stat_val = max(30, min(68, 36 + diff * 2))
-        max_hp = max(45, 55 + diff * 3)
+        if node.is_boss_node:
+            names = (
+                ["失控重装机甲", "黑冰核心守卫", "义体领主"]
+                if is_cyber
+                else ["腐化深渊领主", "血斧督军", "古墓骸骨王"]
+            )
+            name = random.choice(names)
+            base_stat = 56
+            base_hp = 115
+            mp_val = 40
+            dice = [6, 6]
+        else:
+            names = (
+                ["失控巡逻机", "义体劫匪", "黑市雇佣兵"]
+                if is_cyber
+                else ["游荡劫匪", "潜伏暗影兽", "腐化哨兵"]
+            )
+            name = random.choice(names)
+            diff = max(0, node.difficulty)
+            base_stat = max(30, min(68, 36 + diff * 2))
+            base_hp = max(45, 55 + diff * 3)
+            mp_val = 20
+            dice = [4] if diff < 10 else [4, 6]
+
+        strength_mult = max(0.5, min(2.0, float(enemy_strength)))
+        stat_val = max(18, min(92, int(round(base_stat * strength_mult))))
+        max_hp = max(25, int(round(base_hp * strength_mult)))
         return Entity(
-            entity_id=f"enemy_rand_{uuid.uuid4().hex[:6]}",
+            entity_id=f"enemy_{'boss' if node.is_boss_node else 'rand'}_{uuid.uuid4().hex[:6]}",
             name=name,
             is_player=False,
             attributes=Attributes(
                 strength=stat_val,
-                dexterity=max(28, stat_val - 2),
-                intelligence=max(25, stat_val - 6),
-                fortune=30,
-                will=max(30, stat_val - 4),
+                dexterity=max(18, min(92, stat_val - 2)),
+                intelligence=max(18, min(92, stat_val - 6)),
+                fortune=max(18, min(85, int(round(30 * strength_mult)))),
+                will=max(18, min(92, stat_val - 4)),
                 tolerance=stat_val,
             ),
             hp=max_hp,
             max_hp=max_hp,
-            mp=20,
-            max_mp=20,
+            mp=mp_val,
+            max_mp=mp_val,
             is_alive=True,
-            extra_dice=[4] if diff < 10 else [4, 6],
+            extra_dice=dice,
             status_effects=[],
         )
 
@@ -131,12 +151,17 @@ class EventMixin:
         spawned_enemy: Entity | None = None
         existing_enemy_names: list[str] = []
 
+        enemy_strength = float(
+            ((world_meta or {}).get("map_config") or {}).get("enemy_strength", 1.0)
+        )
         if chosen_type == EventType.COMBAT:
             if alive_preset:
                 node.enemy_ids = alive_preset
                 existing_enemy_names = [all_entities[eid].name for eid in alive_preset]
             else:
-                spawned_enemy = self._build_random_enemy(node, genre=genre)
+                spawned_enemy = self._build_random_enemy(
+                    node, genre=genre, enemy_strength=enemy_strength
+                )
                 spawned_entities.append(spawned_enemy)
                 node.enemy_ids = [spawned_enemy.entity_id]
                 existing_enemy_names = [spawned_enemy.name]

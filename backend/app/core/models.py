@@ -1,12 +1,46 @@
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 BASE_ATTR_VALUE = 30
 TOTAL_ALLOCATION_POINTS = 60
 MAX_PLAYER_SKILLS = 4
+
+
+class NodeWeightConfig(BaseModel):
+    """中间层节点类型生成权重（城镇/事件/战斗）"""
+
+    town: float = Field(default=0.15, ge=0.0, le=1.0, description="城镇/休整节点权重")
+    event: float = Field(default=0.42, ge=0.0, le=1.0, description="奇遇/事件节点权重")
+    combat: float = Field(default=0.43, ge=0.0, le=1.0, description="战斗节点权重")
+
+    @model_validator(mode="after")
+    def _ensure_positive_sum(self) -> "NodeWeightConfig":
+        if self.town + self.event + self.combat <= 0:
+            raise ValueError("节点类型权重之和必须大于 0")
+        return self
+
+
+class MapGenConfig(BaseModel):
+    """玩家可调节的地图生成参数"""
+
+    num_layers: int = Field(default=5, ge=3, le=8, description="地图总层数（含起点层与终局层）")
+    min_nodes_per_layer: int = Field(default=2, ge=1, le=4, description="中间每层最少节点数")
+    max_nodes_per_layer: int = Field(default=3, ge=1, le=4, description="中间每层最多节点数")
+    node_weights: NodeWeightConfig = Field(
+        default_factory=NodeWeightConfig, description="节点类型权重"
+    )
+    enemy_strength: float = Field(
+        default=1.0, ge=0.5, le=2.0, description="敌人强度倍率（0.5 ~ 2.0）"
+    )
+
+    @model_validator(mode="after")
+    def _ensure_node_count_order(self) -> "MapGenConfig":
+        if self.max_nodes_per_layer < self.min_nodes_per_layer:
+            self.max_nodes_per_layer = self.min_nodes_per_layer
+        return self
 
 
 class Attributes(BaseModel):

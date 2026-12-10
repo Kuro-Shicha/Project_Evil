@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.agent.graph import service, store
-from app.core.models import Attributes, calculate_derived_vitals
+from app.core.models import Attributes, MapGenConfig, calculate_derived_vitals
 from app.core.rag import retrieve_game_context
 from app.core.world_loader import (
     delete_world_template,
@@ -34,7 +34,14 @@ class NewGameRequest(BaseModel):
         default=None,
         description="6项属性自由分配点数（不传 character_id 时必填）",
     )
-    use_random_map: bool = Field(default=False, description="是否改用随机分层地图骨架（默认使用剧本预设地图）")
+    use_random_map: bool = Field(
+        default=True,
+        description="是否按世界观与 map_config 动态生成分层地图（默认开启，节点与敌人由 LLM 渲染）",
+    )
+    map_config: MapGenConfig | None = Field(
+        default=None,
+        description="玩家自定义的地图生成参数（层数、每层节点数、节点权重、敌人强度）",
+    )
 
 
 class CharacterPreviewRequest(BaseModel):
@@ -99,6 +106,7 @@ def start_new_game(req: NewGameRequest):
             player_name=player_name,
             allocation=allocation,
             use_random_map=req.use_random_map,
+            map_config=req.map_config,
             starter_skill=starter_skill,
             player_bio=player_bio,
         )
@@ -120,10 +128,13 @@ def reset_game():
         if sum(raw_alloc.values()) == 60:
             allocation = raw_alloc
     starter_skill = cur_player.skills[0] if (cur_player and cur_player.skills) else None
+    cur_map_config = (cur_world.get("meta") or {}).get("map_config")
     snapshot = service.init_world(
         world_id=world_id,
         player_name=player_name,
         allocation=allocation,
+        use_random_map=True,
+        map_config=cur_map_config,
         starter_skill=starter_skill,
     )
     return {"status": "reset", "snapshot": snapshot}
@@ -247,6 +258,7 @@ def upload_world_template(raw_template: dict[str, Any]):
                 "goal": tpl.goal,
                 "node_count": len(tpl.nodes),
                 "enemy_count": len(tpl.enemies),
+                "map_config": tpl.map_config.model_dump(mode="json"),
             },
         }
     except Exception as e:

@@ -10,6 +10,7 @@ from app.core.models import (
     Entity,
     EventType,
     InventoryGrid,
+    MapGenConfig,
     MapNode,
     Skill,
     StatusEffect,
@@ -152,11 +153,12 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
         world_id: str = "dark_forest",
         player_name: str = "无名旅者",
         allocation: dict[str, int] | None = None,
-        use_random_map: bool = False,
+        use_random_map: bool | None = None,
+        map_config: MapGenConfig | dict[str, Any] | None = None,
         starter_skill: dict[str, Any] | Skill | None = None,
         player_bio: str = "",
     ) -> dict:
-        """从世界观 JSON 剧本插件初始化全新一局游戏（角色初始携带 1 个由 LLM/人物卡生成的技能）"""
+        """从世界观配置初始化全新一局游戏（支持玩家自定义地图层数、每层节点数、节点权重与敌人强度）"""
         with self._lock:
             tpl = load_world_template(world_id)
             alloc = allocation or {
@@ -170,12 +172,20 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
             attrs = Attributes.from_player_allocation(**alloc)
             max_hp, max_mp = calculate_derived_vitals(attrs)
 
+            if isinstance(map_config, MapGenConfig):
+                effective_map_cfg = map_config
+            elif isinstance(map_config, dict):
+                effective_map_cfg = MapGenConfig.model_validate(map_config)
+            else:
+                effective_map_cfg = tpl.map_config
+
             world_meta = {
                 "world_id": tpl.world_id,
                 "title": tpl.title,
                 "genre": tpl.genre,
                 "background_prompt": tpl.background_prompt,
                 "goal": tpl.goal,
+                "map_config": effective_map_cfg.model_dump(mode="json"),
                 "game_status": "playing",
             }
 
@@ -208,16 +218,21 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
                 inventory=InventoryGrid(cols=6, rows=5, items=[], pending_loot=[]),
             )
 
-            if use_random_map or not tpl.nodes:
+            should_generate_random = (
+                use_random_map is True
+                or map_config is not None
+                or not tpl.nodes
+            )
+            if should_generate_random:
                 map_nodes, cloned_enemies, start_node_id = generate_layered_map_skeleton(
                     preset_enemies=tpl.enemies,
-                    num_layers=5,
+                    map_config=effective_map_cfg,
                 )
             else:
                 map_nodes, cloned_enemies, start_node_id = self._build_map_from_template(
                     template_nodes=tpl.nodes,
                     preset_enemies=tpl.enemies,
-                    start_node_id=tpl.start_node_id,
+                    start_node_id=tpl.start_node_id or tpl.nodes[0].node_id,
                 )
 
             all_entities_map: dict[str, Entity] = {
