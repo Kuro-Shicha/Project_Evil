@@ -68,6 +68,20 @@ class NarrativeLogRow(Base):
     timestamp: Mapped[str] = mapped_column(String, default="")
 
 
+class AgentTraceRow(Base):
+    """Agent 单回合完整运行追踪（规划输入/输出、校验重试、降级原因、RAG 召回、多步执行与耗时）"""
+
+    __tablename__ = "agent_traces"
+
+    trace_id: Mapped[str] = mapped_column(String, primary_key=True)
+    created_at: Mapped[str] = mapped_column(String, default="")
+    user_input: Mapped[str] = mapped_column(String, default="")
+    status: Mapped[str] = mapped_column(String, default="ok")
+    fallback_reason: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    total_ms: Mapped[int] = mapped_column(Integer, default=0)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
 class CharacterProfileRow(Base):
     """玩家人物卡库（主界面 CRUD，独立于单局存档，重开不丢失）"""
 
@@ -565,4 +579,35 @@ class GameStore:
                 }
                 for r in rows
             ]
+
+    # ---------- AgentTrace CRUD ----------
+
+    def save_agent_trace(self, trace: dict[str, Any]) -> dict[str, Any]:
+        created_at = trace.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        trace_payload = {**trace, "created_at": created_at}
+        with Session(self.engine) as session:
+            session.merge(
+                AgentTraceRow(
+                    trace_id=trace_payload["trace_id"],
+                    created_at=created_at,
+                    user_input=str(trace_payload.get("user_input", "")),
+                    status=str(trace_payload.get("status", "ok")),
+                    fallback_reason=trace_payload.get("fallback_reason"),
+                    total_ms=int(trace_payload.get("total_ms", 0)),
+                    data=trace_payload,
+                )
+            )
+            session.commit()
+        return trace_payload
+
+    def list_agent_traces(self, limit: int = 30) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            stmt = select(AgentTraceRow).order_by(AgentTraceRow.created_at.desc()).limit(limit)
+            rows = session.scalars(stmt).all()
+            return [r.data for r in rows]
+
+    def get_agent_trace(self, trace_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(AgentTraceRow, trace_id)
+            return row.data if row else None
 

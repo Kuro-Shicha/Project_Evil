@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.graph import service, store
 from app.core.models import Attributes, calculate_derived_vitals
+from app.core.rag import retrieve_game_context
 from app.core.world_loader import (
     delete_world_template,
     list_world_templates,
@@ -138,6 +139,28 @@ def list_events(limit: int = 50):
 def list_narrative_history(limit: int = 200):
     """查询持久化剧情与对话历史（用于 F5 刷新完整恢复对话流）"""
     return {"history": store.list_narrative_logs(limit=limit)}
+
+
+@router.get("/traces")
+def list_agent_traces(limit: int = 30):
+    """查询最近的 Agent 运行追踪记录（规划输入/输出、校验重试、降级原因、RAG 召回与耗时）"""
+    return {"traces": store.list_agent_traces(limit=max(1, min(100, limit)))}
+
+
+@router.get("/traces/{trace_id}")
+def get_agent_trace_detail(trace_id: str):
+    """查询单条 Agent 运行追踪详情"""
+    trace = store.get_agent_trace(trace_id)
+    if trace is None:
+        raise HTTPException(status_code=404, detail=f"未找到追踪记录: {trace_id}")
+    return {"trace": trace}
+
+
+@router.get("/rag/search")
+def search_rag_knowledge(q: str, top_k: int = 4):
+    """调试/展示接口：针对当前世界观、NPC 资料与历史剧情执行 RAG 检索并返回来源与得分"""
+    hits = retrieve_game_context(store, query=q, top_k=max(1, min(10, top_k)))
+    return {"query": q, "hits": hits}
 
 
 # ==================== 人物卡 CRUD ====================

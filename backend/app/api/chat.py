@@ -46,6 +46,10 @@ def _stream_turn(user_input: str) -> Iterator[dict[str, str]]:
                             "rolls": turn_rolls,
                             "state_changes": turn_changes,
                             "result": raw_res,
+                            "rag_hits": chunk.get("rag_hits", []),
+                            "status": chunk.get("status", "ok"),
+                            "fallback_reason": chunk.get("fallback_reason"),
+                            "step_count": chunk.get("step_count", 1),
                         },
                         ensure_ascii=False,
                     ),
@@ -56,6 +60,11 @@ def _stream_turn(user_input: str) -> Iterator[dict[str, str]]:
                 yield {
                     "event": "narrative_delta",
                     "data": json.dumps({"delta": delta}, ensure_ascii=False),
+                }
+            elif msg_type == "agent_trace":
+                yield {
+                    "event": "agent_trace",
+                    "data": json.dumps(chunk.get("trace") or {}, ensure_ascii=False),
                 }
 
         full_narrative = "".join(narrative_parts).strip()
