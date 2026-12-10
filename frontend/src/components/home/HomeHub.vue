@@ -2,6 +2,7 @@
 import {
   Compass,
   Cpu,
+  FileText,
   Globe2,
   Play,
   Sparkles,
@@ -12,9 +13,10 @@ import { computed, ref, watchEffect } from 'vue'
 import { useGameStore } from '../../stores/gameStore'
 import CharacterManager from './CharacterManager.vue'
 import LLMManager from './LLMManager.vue'
+import PromptManager from './PromptManager.vue'
 import WorldManager from './WorldManager.vue'
 
-type HomeTab = 'start' | 'characters' | 'worlds' | 'llm'
+type HomeTab = 'start' | 'characters' | 'worlds' | 'prompt' | 'llm'
 
 const store = useGameStore()
 const activeTab = ref<HomeTab>('start')
@@ -35,10 +37,11 @@ watchEffect(() => {
 const hasActiveSave = computed(() => Boolean(store.snapshot?.current_node))
 
 const tabs: Array<{ id: HomeTab; label: string; icon: unknown }> = [
-  { id: 'start', label: '冒险启程', icon: Compass },
-  { id: 'characters', label: '人物卡管理', icon: Users },
+  { id: 'start', label: '开始游戏', icon: Compass },
+  { id: 'characters', label: '人物卡', icon: Users },
   { id: 'worlds', label: '世界观剧本', icon: Globe2 },
-  { id: 'llm', label: 'LLM 模型配置', icon: Cpu },
+  { id: 'prompt', label: '叙事提示词', icon: FileText },
+  { id: 'llm', label: '模型配置', icon: Cpu },
 ]
 
 async function handleStartNew() {
@@ -73,11 +76,8 @@ async function handleStartNew() {
         </div>
         <div>
           <h1 class="font-serif-rpg text-xl font-bold tracking-wider text-amber-100">
-            PROJECT EVIL · AI-TRPG 沙盒大厅
+            PROJECT EVIL
           </h1>
-          <p class="text-xs text-stone-400">
-            确定性规则引擎 × 自由意图 LLM 叙事 × 热插拔世界观剧本
-          </p>
         </div>
       </div>
 
@@ -108,7 +108,7 @@ async function handleStartNew() {
           @click="store.continueAdventure()"
         >
           <Play class="h-3.5 w-3.5" />
-          继续当前冒险 (v{{ store.snapshot?.world.version }})
+          继续当前对局 (v{{ store.snapshot?.world.version }})
         </button>
       </div>
     </header>
@@ -142,7 +142,7 @@ async function handleStartNew() {
         <div class="space-y-3">
           <div class="flex items-center justify-between">
             <h2 class="font-serif-rpg text-base font-bold text-stone-100">
-              第一步：选择出战人物卡
+              1. 选择人物卡
             </h2>
             <button
               type="button"
@@ -188,7 +188,7 @@ async function handleStartNew() {
         <div class="space-y-3">
           <div class="flex items-center justify-between">
             <h2 class="font-serif-rpg text-base font-bold text-stone-100">
-              第二步：选择世界观剧本
+              2. 选择世界观剧本
             </h2>
             <button
               type="button"
@@ -235,7 +235,7 @@ async function handleStartNew() {
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-stone-800 pt-4">
         <span class="text-xs text-stone-400">
-          开启新局会重置当前单局存档，人物卡库、世界观库与 LLM 配置均永久保留。
+          开始新局会重置当前进度，人物卡、剧本与模型配置不受影响。
         </span>
         <button
           type="button"
@@ -244,7 +244,7 @@ async function handleStartNew() {
           @click="handleStartNew"
         >
           <Sparkles class="h-4 w-4" />
-          {{ store.isLoading ? '正在生成世界...' : '开启全新冒险' }}
+          {{ store.isLoading ? '加载中...' : '开始新局' }}
         </button>
       </div>
     </section>
@@ -255,7 +255,10 @@ async function handleStartNew() {
     <!-- Tab 3: 世界观剧本 CRUD -->
     <WorldManager v-else-if="activeTab === 'worlds'" />
 
-    <!-- Tab 4: LLM 配置 CRUD & 热切换 -->
+    <!-- Tab 4: DM 叙事提示词编辑（仅叙事层） -->
+    <PromptManager v-else-if="activeTab === 'prompt'" />
+
+    <!-- Tab 5: LLM 配置 CRUD & 热切换 -->
     <LLMManager v-else-if="activeTab === 'llm'" />
   </div>
 </template>

@@ -3,7 +3,7 @@ import uuid
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.agent.simple_graph import store
+from app.agent.simple_graph import NARRATOR_PROMPT, get_active_narrator_prompt, store
 
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
@@ -14,7 +14,7 @@ class LLMConfigCreate(BaseModel):
     base_url: str = Field(..., min_length=1, description="OpenAI 兼容接口地址")
     model: str = Field(..., min_length=1, description="模型名称")
     api_key: str = Field(..., min_length=1, description="API Key")
-    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)# 越高越随机，越低越确定
     is_active: bool = Field(default=False)
 
 
@@ -109,3 +109,45 @@ def delete_llm_config(config_id: str):
     if not store.delete_llm_config(config_id):
         raise HTTPException(status_code=404, detail="LLM 配置不存在")
     return {"status": "deleted", "config_id": config_id}
+
+
+# ==================== DM 叙事提示词（仅开放叙事层，不暴露规则路由） ====================
+
+
+class NarratorPromptUpdate(BaseModel):
+    prompt: str = Field(..., min_length=10, max_length=4000, description="自定义 DM 叙事提示词")
+
+
+@router.get("/narrator-prompt")
+def get_narrator_prompt():
+    current = get_active_narrator_prompt()
+    return {
+        "prompt": current,
+        "default_prompt": NARRATOR_PROMPT,
+        "is_custom": store.get_setting("narrator_prompt") is not None,
+    }
+
+
+@router.put("/narrator-prompt")
+def update_narrator_prompt(req: NarratorPromptUpdate):
+    cleaned = req.prompt.strip()
+    if len(cleaned) < 10:
+        raise HTTPException(status_code=400, detail="叙事提示词不能少于 10 个字符")
+    store.set_setting("narrator_prompt", cleaned)
+    return {
+        "status": "updated",
+        "prompt": cleaned,
+        "default_prompt": NARRATOR_PROMPT,
+        "is_custom": True,
+    }
+
+
+@router.post("/narrator-prompt/reset")
+def reset_narrator_prompt():
+    store.delete_setting("narrator_prompt")
+    return {
+        "status": "reset",
+        "prompt": NARRATOR_PROMPT,
+        "default_prompt": NARRATOR_PROMPT,
+        "is_custom": False,
+    }

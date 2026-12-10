@@ -1,27 +1,12 @@
 <script setup lang="ts">
-import { BookOpen, Loader2, Send, Sparkles } from 'lucide-vue-next'
-import { computed, nextTick, ref, watch } from 'vue'
+import { BookOpen, Loader2, RefreshCw, Send, Sparkles } from 'lucide-vue-next'
+import { nextTick, ref, watch } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import RollAndDiffPanel from './RollAndDiffPanel.vue'
 
 const store = useGameStore()
 const inputText = ref('')
 const scrollRef = ref<HTMLElement | null>(null)
-
-// 仅作灵感提示，绝不限制玩家自由输入
-const inspirationHints = computed(() => {
-  const type = store.snapshot?.current_node?.node_type
-  if (type === 'town') {
-    return ['在壁炉边休整恢复体力', '向酒馆老板打听迷雾森林的传闻', '前往迷雾森林']
-  }
-  if (type === 'event') {
-    return ['我用火把尝试烧掉面前的毒藤', '屏住呼吸从藤蔓缝隙钻过去', '前往阴暗山洞']
-  }
-  if (type === 'combat') {
-    return ['我挥剑正面劈向洞穴哥布林', '我绕到哥布林背后发动敏捷偷袭', '用魔力凝聚火球砸向它']
-  }
-  return ['观察四周环境']
-})
 
 function scrollToBottom() {
   nextTick(() => {
@@ -58,11 +43,11 @@ function useHint(hint: string) {
     <div class="flex items-center justify-between border-b border-stone-800/80 px-4 py-2.5">
       <div class="flex items-center gap-2 text-xs font-semibold tracking-wider text-stone-300">
         <BookOpen class="h-4 w-4 text-amber-400" />
-        冒险日志 · 地下城主叙事
+        事件记录
       </div>
       <span v-if="store.isStreaming" class="flex items-center gap-1.5 text-xs text-amber-300">
         <Loader2 class="h-3.5 w-3.5 animate-spin" />
-        DM 正在裁决并编织剧情...
+        处理中...
       </span>
     </div>
 
@@ -96,7 +81,7 @@ function useHint(hint: string) {
           >
             <div class="mb-2 flex items-center gap-1.5 text-[11px] text-stone-400">
               <Sparkles class="h-3.5 w-3.5 text-amber-400" />
-              <span class="font-semibold text-amber-200/90">地下城主 (DM)</span>
+              <span class="font-semibold text-amber-200/90">DM</span>
               <span>· {{ item.timestamp }}</span>
             </div>
 
@@ -120,11 +105,31 @@ function useHint(hint: string) {
 
     <!-- 底部自由输入区 -->
     <div class="border-t border-stone-800/90 bg-stone-950/90 p-3.5">
-      <!-- 灵感参考（点击即发，也可完全自由输入） -->
+      <!-- 动态生成的上下文行动灵感（点击即发，也可完全自由输入） -->
       <div class="mb-2.5 flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] text-stone-500">行动灵感：</span>
+        <span class="flex items-center gap-1 text-[11px] text-stone-500">
+          参考行动：
+          <button
+            type="button"
+            title="换一批"
+            :disabled="store.isStreaming || store.isLoadingSuggestions"
+            class="rounded p-0.5 text-stone-500 hover:text-amber-300 disabled:opacity-40"
+            @click="store.refreshSuggestions()"
+          >
+            <RefreshCw
+              class="h-3 w-3"
+              :class="store.isLoadingSuggestions ? 'animate-spin text-amber-400' : ''"
+            />
+          </button>
+        </span>
+        <span
+          v-if="store.isLoadingSuggestions && store.suggestions.length === 0"
+          class="text-[11px] text-stone-500"
+        >
+          生成中...
+        </span>
         <button
-          v-for="hint in inspirationHints"
+          v-for="hint in store.suggestions"
           :key="hint"
           type="button"
           :disabled="store.isStreaming"
@@ -140,7 +145,7 @@ function useHint(hint: string) {
           v-model="inputText"
           type="text"
           :disabled="store.isStreaming"
-          placeholder="自由输入任何你想做的事（例如：爬到树上侦察、用火把烧毒藤、绕后偷袭哥布林）..."
+          placeholder="输入你的行动..."
           class="flex-1 rounded-xl border border-stone-700/90 bg-stone-900 px-4 py-2.5 text-sm text-stone-100 placeholder-stone-500 outline-none transition focus:border-amber-500/70 focus:ring-2 focus:ring-amber-500/20 disabled:opacity-50"
         />
         <button

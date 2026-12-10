@@ -11,6 +11,7 @@ export interface StreamActionCallbacks {
   onTurnResult: (payload: TurnResultPayload) => void
   onNarrativeDelta: (delta: string) => void
   onSnapshot: (snapshot: GameSnapshot) => void
+  onSuggestions?: (suggestions: string[]) => void
   onDone: (info: { status: string; version: number }) => void
   onError: (message: string) => void
 }
@@ -197,6 +198,101 @@ export async function deleteLLMConfig(configId: string): Promise<void> {
   await parseJsonOrThrow(resp, '删除 LLM 配置失败')
 }
 
+export async function fetchNarratorPrompt(): Promise<{
+  prompt: string
+  default_prompt: string
+  is_custom: boolean
+}> {
+  const resp = await fetch('/api/llm/narrator-prompt')
+  return parseJsonOrThrow(resp, '获取叙事提示词失败')
+}
+
+export async function saveNarratorPrompt(prompt: string): Promise<{
+  prompt: string
+  default_prompt: string
+  is_custom: boolean
+}> {
+  const resp = await fetch('/api/llm/narrator-prompt', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  })
+  return parseJsonOrThrow(resp, '保存叙事提示词失败')
+}
+
+export async function resetNarratorPrompt(): Promise<{
+  prompt: string
+  default_prompt: string
+  is_custom: boolean
+}> {
+  const resp = await fetch('/api/llm/narrator-prompt/reset', { method: 'POST' })
+  return parseJsonOrThrow(resp, '恢复默认提示词失败')
+}
+
+// ==================== 塔科夫式物品栏 & 战利品 ====================
+
+export async function placeLootItem(payload: {
+  item_id: string
+  x: number
+  y: number
+  rotated: boolean
+}): Promise<GameSnapshot> {
+  const resp = await fetch('/api/game/inventory/loot/place', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await parseJsonOrThrow(resp, '放入物品栏失败')
+  return data.snapshot
+}
+
+export async function moveInventoryItem(payload: {
+  item_id: string
+  x: number
+  y: number
+  rotated: boolean
+}): Promise<GameSnapshot> {
+  const resp = await fetch('/api/game/inventory/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await parseJsonOrThrow(resp, '移动物品失败')
+  return data.snapshot
+}
+
+export async function deleteInventoryItem(itemId: string): Promise<GameSnapshot> {
+  const resp = await fetch(`/api/game/inventory/items/${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  })
+  const data = await parseJsonOrThrow(resp, '删除物品失败')
+  return data.snapshot
+}
+
+export async function discardLootItem(itemId: string): Promise<GameSnapshot> {
+  const resp = await fetch(`/api/game/inventory/loot/${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  })
+  const data = await parseJsonOrThrow(resp, '丢弃战利品失败')
+  return data.snapshot
+}
+
+export async function clearPendingLoot(): Promise<GameSnapshot> {
+  const resp = await fetch('/api/game/inventory/loot/clear', { method: 'POST' })
+  const data = await parseJsonOrThrow(resp, '放弃战利品失败')
+  return data.snapshot
+}
+
+export async function fetchSuggestions(recentNarrative = ''): Promise<string[]> {
+  const resp = await fetch('/api/chat/suggestions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recent_narrative: recentNarrative }),
+  })
+  const data = await parseJsonOrThrow(resp, '获取行动灵感失败')
+  return data.suggestions ?? []
+}
+
 // ==================== SSE 动作流 ====================
 
 export async function streamAction(
@@ -244,6 +340,8 @@ export async function streamAction(
         callbacks.onNarrativeDelta(parsed.delta ?? '')
       } else if (eventName === 'snapshot') {
         callbacks.onSnapshot(parsed as GameSnapshot)
+      } else if (eventName === 'suggestions') {
+        callbacks.onSuggestions?.(parsed.suggestions ?? [])
       } else if (eventName === 'done') {
         callbacks.onDone(parsed)
       } else if (eventName === 'error') {

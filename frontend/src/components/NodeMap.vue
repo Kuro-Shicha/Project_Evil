@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, Compass, Cpu, Flag, Home, Skull, Sparkles, Swords } from 'lucide-vue-next'
+import { ArrowLeft, Compass, Cpu, Flag, Home, Lock, Skull, Sparkles, Swords } from 'lucide-vue-next'
 import { computed } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import { NODE_TYPE_META, type NodeSummary, type NodeType } from '../types/game'
@@ -7,6 +7,8 @@ import { NODE_TYPE_META, type NodeSummary, type NodeType } from '../types/game'
 const store = useGameStore()
 
 const currentNode = computed(() => store.snapshot?.current_node ?? null)
+const canMove = computed(() => store.snapshot?.can_move ?? true)
+const moveLockReason = computed(() => store.snapshot?.move_lock_reason ?? null)
 const worldMeta = computed(() => store.snapshot?.world_meta ?? null)
 const neighbors = computed(() => store.snapshot?.neighbors ?? [])
 const allNodes = computed(() => store.snapshot?.all_nodes ?? [])
@@ -107,7 +109,7 @@ function nodeIcon(type: NodeType) {
 }
 
 function handleNodeClick(node: LayoutNode) {
-  if (store.isStreaming) return
+  if (store.isStreaming || !canMove.value) return
   if (node.node_id === currentNode.value?.node_id) return
   if (!neighborIds.value.has(node.node_id)) return
   store.sendAction(`前往${node.node_name}`)
@@ -175,7 +177,14 @@ function handleNodeClick(node: LayoutNode) {
         </span>
       </div>
 
-      <span class="flex items-center gap-1 text-[11px] text-stone-500">
+      <span
+        v-if="!canMove && moveLockReason"
+        class="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] text-amber-200"
+      >
+        <Lock class="h-3 w-3" />
+        {{ moveLockReason }}
+      </span>
+      <span v-else class="flex items-center gap-1 text-[11px] text-stone-500">
         <Compass class="h-3.5 w-3.5 text-amber-400/70" />
         点击高亮相连节点可直接前往
       </span>

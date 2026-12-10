@@ -1,163 +1,149 @@
-# 🎲 AI-TRPG Sandbox
+# Project Evil
 
-> **由 LLM 驱动叙事、由确定性系统控制世界状态的交互式 Agent 沙盒引擎。**
+一个基于 LangGraph、FastAPI (SSE)、SQLite 和 Vue 3 的 AI-TRPG 沙盒项目。
 
-一个基于 **LangGraph + MCP + SQLite + 分层混合记忆 + Vue 3** 构建的全栈 AI Agent 应用。通过将“非确定性的自然语言叙事”与“确定性的规则裁决及状态存储”彻底解耦，解决长程交互中常见的**设定遗忘、数值幻觉与状态不一致**问题。
-
----
-
-## ✨ 核心设计原则
-
-> **铁律：AI 负责理解意图与编写剧情，代码负责记账、掷骰与裁决。**
-
-1. **权威状态与叙事分离（Single Source of Truth）**
-   - 血量、背包、地图坐标、战争迷雾、NPC 生死等硬状态统一存储在 **SQLite**（唯一可信源）。
-   - 所有状态变更必须通过 **GameWorld-MCP** 调用纯 Python 业务层执行数据库事务，并产出带单调递增版本号（`version`）的结构化 `Event`。LLM 仅能基于真实执行结果生成剧情，彻底杜绝“口嗨改数值”或“死人复活”。
-2. **分层混合记忆架构（Layered Hybrid Memory）**
-   - **硬状态（SQLite）**：精确存储角色属性、物品归属、地图迷雾与事件日志。
-   - **静态设定（Chroma RAG，规划中）**：索引世界观背景、规则书与地点描述。
-   - **动态关系网（NetworkX，规划中）**：仅由规则引擎产出的确定性 `Event` 驱动更新实体三元组（如 `玩家 --[击杀]--> 哥布林守卫`），禁止依赖 LLM 从剧情文本反向抽取硬状态。
-3. **人机协同与断点恢复（Human-in-the-Loop）**
-   - 基于 **LangGraph `interrupt` + `AsyncSqliteSaver`** 实现状态机 Checkpoint 持久化。攻击、开锁等高危动作自动挂起并推送确认卡片，玩家确认后再恢复执行 MCP 工具。
-4. **事件驱动的 SSE 实时联动**
-   - 后端先完成 SQLite 事务落库，再通过 SSE 推送带 `version` 的 `state_event` 与流式 `narrative_delta`；页面刷新（F5）时直接拉取 `GET /api/game/snapshot` 恢复状态。
+项目的核心思路是将**自然语言叙事**与**游戏规则状态**拆开处理：大模型负责理解玩家的自由输入并生成剧情，所有掷骰判定、血量计算、节点合法性校验与状态落库都由后端 Python 代码完成，避免长对话下的数值错乱和状态漂移。
 
 ---
 
-## 🏗️ 系统架构
+## 核心机制
+
+### 1. 自由意图映射与规则裁决
+玩家在输入框中可以输入任意行动描述，不限定固定选项。LangGraph 的 `plan` 节点会将自然语言映射为 4 类后端动作（`move`、`attack`、`attribute_check`、`rest`），再交由 `GameService` 校验当前节点类型、目标存活状态与邻接关系并写入 SQLite。
+
+### 2. 判定系统与属性设计
+- **六维属性**：力量、敏捷、智力、运气、意志、生理耐受。每项基础 30 点，开局自由分配 60 点，创建后通过 Pydantic `frozen=True` 锁定不可永久成长，局内仅受异常状态临时修正。
+- **掷骰公式**：`最终点数 = max(0, 1d100 + 节点难度修正 - 额外骰子之和 - 组合修正)`。点数小于等于属性即成功（相等为艰难成功），原骰 `99~100` 强制大失败，原骰 `1~5` 或最终点数小于等于属性一半为大成功。
+- **额外骰池与组合规则**：每 5 次移动触发一次运气判定，成功可获得额外骰子（上限 5 颗，满后可替换低面数骰）。全同点（豹子）和三连顺子等特殊组合通过独立规则列表 `COMBO_RULES` 注册，新增组合无需修改主判定逻辑。
+
+### 3. 快照差分与过程透明化
+动作执行前后分别读取世界快照，由 `diff_snapshots` 自动比对节点切换、HP/MP、存活状态、额外骰池、异常状态以及 6 维有效属性变化；同时将本次行动触发的掷骰明细统一收集为 `rolls`，通过 SSE 推给前端展示判定过程与属性变化。
+
+### 4. 可插拔世界观剧本与多 LLM 切换
+- **世界观剧本**：以 JSON 文件存放在 `backend/data/worlds/`（内置暗黑奇幻与赛博朋克两套 6 节点剧本）。加载或编辑时会执行 Pydantic Schema 校验与 BFS 地图连通性检查，并将剧本背景提示词与游戏目标注入 DM 上下文。
+- **主界面管理**：提供人物卡 CRUD、世界观剧本 CRUD（支持在线编辑与导入 JSON）、以及多 LLM 配置管理（支持 OpenAI 兼容接口，切换后下一回合生效，无需重启服务）。
+
+---
+
+## 架构概览
 
 ```mermaid
 graph TD
-    User["玩家 / Vue 3 前端"] -->|动作指令 & 确认信号| API["FastAPI + SSE"]
-    API -->|驱动状态机| LG["LangGraph 状态编排层"]
+    User["Vue 3 前端"] -->|REST CRUD / 动作输入| API["FastAPI + SSE"]
+    API --> LG["LangGraph (plan -> execute -> narrate)"]
 
-    subgraph 分层记忆与状态
-        LG -->|读取权威状态| DB[("SQLite 数据库")]
-        LG -.->|检索静态设定| RAG[("Chroma 向量库 (阶段 3)")]
-        LG -.->|查询实体关系| KG[("NetworkX 关系图 (阶段 3)")]
+    subgraph 规则与持久化
+        LG --> SVC["GameService"]
+        SVC --> DICE["dice.py (1d100 + 额外骰池)"]
+        SVC --> DB[("SQLite (game.db)")]
+        LG --> DIFF["diff.py (快照差分)"]
     end
 
-    subgraph 工具协议层
-        LG -->|高危动作 Interrupt| Confirm["人工确认卡片 (SqliteSaver)"]
-        Confirm -->|确认后恢复| MCP["GameWorld-MCP Server"]
-        MCP -->|调用确定性业务| Services["Rule / Map / Inventory Services"]
+    subgraph 配置与剧本
+        WORLDS["data/worlds/*.json"] --> SVC
+        LLM["llm_configs 表"] --> LG
     end
 
-    Services -->|事务落库 + 产出带 version 的 Event| DB
-    Services -.->|事件驱动更新三元组| KG
-    Services -->|SSE 推送 state_event| User
-    LG -->|基于真实结果流式叙事| User
+    DIFF -->|SSE: turn_result| User
+    LG -->|SSE: narrative_delta| User
+    SVC -->|SSE / GET snapshot| User
 ```
 
 ---
 
-## 🛠️ 技术栈
+## 技术栈
 
-| 模块 | 技术选型 | 说明 |
-| :--- | :--- | :--- |
-| **后端框架** | FastAPI + `sse-starlette` | 异步接口、快照恢复与 SSE 流式事件推送 |
-| **Agent 编排** | LangGraph + `langgraph-checkpoint-sqlite` | 状态机流转、高危动作 `interrupt` 与 Checkpoint 持久化 |
-| **工具协议** | Python MCP SDK (`FastMCP`) + `langchain-mcp-adapters` | 统一封装单 `GameWorld-MCP` Server |
-| **数据与记忆** | SQLite (`SQLAlchemy` + `aiosqlite`) / ChromaDB / NetworkX | 单一可信硬状态 + 静态 RAG + 事件驱动动态图谱 |
-| **前端界面** | Vue 3 + TypeScript + Vite + Pinia + Tailwind CSS v4 | 轻量 CSS Grid 10×10 地图、流式叙事与确认卡片（待开发） |
+- **后端**：Python 3.13 (`uv`)、FastAPI、`sse-starlette`、SQLAlchemy 2.0、SQLite、Pydantic v2、LangGraph、`langchain-openai`
+- **前端**：Vue 3、TypeScript、Vite 6、Pinia 3、Tailwind CSS v4、`lucide-vue-next`
 
 ---
 
-## 🗺️ 分阶段开发进度
+## 目录结构
 
-- [x] **阶段 1：最小游戏闭环（已完成）**
-  - `backend/` 独立脚手架（`uv` + Python 3.13）
-  - SQLite 表模型（`WorldState`、`Room`、`Entity`、`GameEvent`）与种子场景（1 房间、1 玩家、1 哥布林守卫）
-  - 确定性规则引擎 `RuleService`（d20 命中检定 + 1d6 伤害计算 + 死亡校验 + 版本化事件）
-  - 统一 `GameWorld-MCP` Server（`get_world_state`、`attack_target`）
-  - LangGraph 状态机（`interrupt` 高危确认 + `AsyncSqliteSaver` + 流式叙事 + 离线降级兜底）
-  - FastAPI 接口（`/api/game/snapshot`、`/api/game/reset`、`/api/chat/action`、`/api/chat/resume`）与终端演示脚本
-- [ ] **阶段 2：完整 V1 规则与前端联调**
-  - 扩展至 2–3 房间、2–3 NPC、10×10 网格移动与战争迷雾（`MapService`）
-  - 背包系统、钥匙校验与开锁高危动作（`InventoryService`）、对话动作
-  - Vue 3 + Pinia + Tailwind CSS v4 前端三栏界面与 SSE 联动
-- [ ] **阶段 3：分层记忆集成**
-  - ChromaDB 静态世界观 RAG（`lore_docs/` + `static_rag.py`）
-  - NetworkX 事件驱动实体关系图（`entity_graph.py`）
+```text
+Project_Evil/
+├── docs/
+│   ├── design.txt                   # 数值与玩法设计稿
+│   └── API.md                       # 后端接口与 SSE 协议文档
+├── backend/
+│   ├── app/
+│   │   ├── main.py                  # FastAPI 入口
+│   │   ├── core/
+│   │   │   ├── dice.py              # 1d100 与额外骰池判定
+│   │   │   ├── models.py            # 属性、实体、节点模型
+│   │   │   ├── diff.py              # 快照差分与判定明细提取
+│   │   │   └── world_loader.py      # 剧本加载与 BFS 连通性校验
+│   │   ├── database/store.py        # SQLAlchemy 表定义与 CRUD
+│   │   ├── services/game_services.py
+│   │   ├── agent/simple_graph.py    # LangGraph 编排与动态 LLM 加载
+│   │   └── api/                     # game.py / chat.py / llm.py
+│   └── data/worlds/                 # 世界观剧本 JSON
+└── frontend/
+    └── src/
+        ├── types/game.ts
+        ├── api/client.ts
+        ├── stores/gameStore.ts
+        └── components/
+            ├── home/                # 主界面、人物卡/世界观/LLM 管理
+            ├── CharacterPanel.vue   # 角色状态与六维属性面板
+            ├── NodeMap.vue          # SVG 节点路线图与敌人状态
+            ├── RollAndDiffPanel.vue # 判定过程与属性变化展示
+            └── NarrativeFeed.vue    # 流式叙事与自由输入区
+```
 
 ---
 
-## 🚀 快速启动（当前阶段 1）
+## 本地运行
 
-### 环境要求
-
-- Python 3.11+（本项目使用 Python 3.13 + `uv`）
-- （可选）OpenAI 兼容的大模型 API Key（OpenAI / DeepSeek / 通义千问等）；未配置或使用 `--mock` 时自动启用离线确定性叙事器
+环境要求：Python 3.11+（建议使用 `uv`）、Node.js 20+、任意 OpenAI 兼容的 LLM API Key（可在 `.env` 或前端主界面中配置）。
 
 ### 1. 安装依赖
 
 ```powershell
 uv sync --directory backend
+npm.cmd --prefix frontend install
 ```
 
-### 2. 配置环境变量（可选，接入真实 LLM）
+### 2. 配置默认模型（可选）
 
 ```powershell
 Copy-Item backend\.env.example backend\.env
-# 编辑 backend\.env，填入 LLM_API_KEY、LLM_BASE_URL、LLM_MODEL
+# 按需填写 LLM_API_KEY、LLM_BASE_URL、LLM_MODEL
 ```
 
-### 3. 终端体验最小闭环
+### 3. 启动服务
+
+需要两个终端分别启动后端与前端：
 
 ```powershell
-# 离线模式交互体验（支持观察、攻击挂起确认、掷骰裁决）
-uv run --directory backend python scripts/cli_demo.py --mock
-
-# 自动化非交互演示
-uv run --directory backend python scripts/cli_demo.py --auto --mock
-```
-
-### 4. 启动 FastAPI 后端服务
-
-```powershell
+# 后端 (http://127.0.0.1:8000)
 uv run --directory backend uvicorn app.main:app --reload --port 8000
+
+# 前端 (http://localhost:5173)
+npm.cmd --prefix frontend run dev
 ```
 
-启动后可访问 `http://127.0.0.1:8000/docs` 查看交互式 API 文档，或通过以下接口调试：
-- `GET /api/game/snapshot`：获取 SQLite 权威世界快照
-- `POST /api/game/reset`：重置世界状态与 Checkpoint
-- `POST /api/chat/action`：提交动作并返回 SSE 事件流（高危动作返回 `action_confirm` 卡片）
-- `POST /api/chat/resume`：确认/取消挂起的高危动作并从 Checkpoint 恢复
+浏览器访问 `http://localhost:5173` 进入主界面。后端接口文档见 [`docs/API.md`](docs/API.md) 或 `http://127.0.0.1:8000/docs`。
 
 ---
 
-## ✅ 核心不变量与验收测试
+## 当前进度
 
-项目通过自动化回归测试（[`backend/tests/test_invariants.py`](backend/tests/test_invariants.py)）持续验证核心架构约束：
+已完成：
+- [x] `1d100` + 额外骰池 + 特殊组合策略判定引擎
+- [x] 不可成长 6 维属性、异常状态修正与 SQLite 持久化
+- [x] 自由意图映射与确定性动作执行（移动、自由检定、战斗、城镇休整）
+- [x] 前后快照差分与判定过程明细追踪
+- [x] JSON 世界观插件加载（Schema + BFS 连通性校验）
+- [x] FastAPI + SSE 流式推送与 Vue 3 主界面（人物卡 / 世界观 / LLM CRUD、SVG 节点图）
 
-- [x] **死人不能复活**：NPC 血量归零后，再次攻击/交互请求会被规则引擎拦截，状态保持死亡。
-- [ ] **无钥匙不开锁**：背包缺失对应钥匙时，规则引擎拒绝执行开锁动作（阶段 2）。
-- [x] **裁决权归属代码**：命中与伤害完全由后端掷骰与公式决定，免疫提示词注入。
-- [x] **刷新不丢档**：`GET /api/game/snapshot` 与 SSE 最终状态完全一致。
-- [x] **中断可恢复**：高危动作触发 `interrupt` 挂起后，确认/取消指令均可从 SQLite Checkpoint 正常续跑。
-- [x] **叙事不篡改状态**：安全观察动作与取消动作不会修改 SQLite 中的任何硬状态。
-
-运行测试：
-
-```powershell
-uv run --directory backend pytest -v
-```
+待开发：
+- [ ] 战斗敏捷先攻轮次、敌人反击与战利品掉落
+- [ ] 静态世界观 RAG（ChromaDB）与事件驱动的实体关系图（NetworkX）
+- [ ] MCP 工具层封装与核心不变量 `pytest` 回归测试
 
 ---
 
-## 📊 长程一致性评测（规划中）
+## License
 
-在 50 轮连续模拟交互下，对比不同架构的稳定性表现（V1 完成后填入实测数据）：
-
-| 评测指标 | Naive Prompt | 纯向量 RAG | 本架构（分层记忆 + MCP） |
-| :--- | :---: | :---: | :---: |
-| 非法数值修改 / 规则违背率 | TBD | TBD | 0%（架构不变量保证） |
-| 世界观与 NPC 设定冲突率 | TBD | TBD | TBD |
-| 单轮平均上下文 Token 消耗 | TBD | TBD | TBD |
-| 端到端首字响应延迟 (TTFT) | TBD | TBD | TBD |
-
----
-
-## 📄 License
-
-MIT License
+MIT

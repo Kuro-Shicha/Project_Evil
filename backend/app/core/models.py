@@ -1,5 +1,7 @@
-from pydantic import BaseModel, ConfigDict, Field
 from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Attributes(BaseModel):
@@ -33,33 +35,72 @@ class Attributes(BaseModel):
 
         return cls(**base)
 
-#异常状态
+# 异常状态
 class StatusEffect(BaseModel):
     # 异常状态属性修正
-    name:str= Field(..., description="异常状态名称")
-    modifier:dict[str, int]= Field(..., description="属性修正字典，如 {'strength': -10, 'dexterity': -5}")
-    duration:int= Field(..., description="持续回合数，-1 表示永久")
+    name: str = Field(..., description="异常状态名称")
+    modifier: dict[str, int] = Field(..., description="属性修正字典，如 {'strength': -10, 'dexterity': -5}")
+    duration: int = Field(..., description="持续回合数，-1 表示永久")
 
-#实体类
+
+# 塔科夫式物品与二维网格背包
+class Item(BaseModel):
+    item_id: str = Field(..., description="物品实例唯一标识")
+    name: str = Field(..., description="物品名称")
+    description: str = Field(default="", description="物品描述")
+    rarity: Literal["common", "rare", "epic"] = Field(default="common", description="品质")
+    width: int = Field(default=1, ge=1, le=6, description="默认占宽（列数）")
+    height: int = Field(default=1, ge=1, le=6, description="默认占高（行数）")
+    modifiers: dict[str, int] = Field(default_factory=dict, description="携带时提供的属性加成")
+
+
+class PlacedItem(BaseModel):
+    item: Item
+    x: int = Field(ge=0, description="左上角列坐标 (0-based)")
+    y: int = Field(ge=0, description="左上角行坐标 (0-based)")
+    rotated: bool = Field(default=False, description="是否旋转90度")
+
+    @property
+    def effective_width(self) -> int:
+        return self.item.height if self.rotated else self.item.width
+
+    @property
+    def effective_height(self) -> int:
+        return self.item.width if self.rotated else self.item.height
+
+
+class InventoryGrid(BaseModel):
+    cols: int = Field(default=6, ge=2, le=12)
+    rows: int = Field(default=5, ge=2, le=12)
+    items: list[PlacedItem] = Field(default_factory=list, description="已放入格子的物品")
+    pending_loot: list[Item] = Field(default_factory=list, description="待拾取的战利品暂存区")
+
+
+# 实体类
 class Entity(BaseModel):
     # 游戏实体（角色、NPC 等）
-    entity_id: str= Field(..., description="实体唯一标识")
-    name: str= Field(..., description="实体名称")
-    is_player: bool= Field(..., description="是否是自机角色")
-    attributes: Attributes= Field(..., description="实体属性")
-    hp: int= Field(..., description="生命值")
-    max_hp: int= Field(..., description="最大生命值")
-    mp: int= Field(..., description="魔法值")
-    max_mp: int= Field(..., description="最大魔法值")
+    entity_id: str = Field(..., description="实体唯一标识")
+    name: str = Field(..., description="实体名称")
+    is_player: bool = Field(..., description="是否是自机角色")
+    attributes: Attributes = Field(..., description="实体属性")
+    hp: int = Field(..., description="生命值")
+    max_hp: int = Field(..., description="最大生命值")
+    mp: int = Field(..., description="魔法值")
+    max_mp: int = Field(..., description="最大魔法值")
     is_alive: bool = True
-    extra_dice: list[int]= Field(default_factory=list, description="额外骰子面数列表", max_length=5)
-    status_effects: list[StatusEffect]= Field(default_factory=list, description="异常状态列表")
+    extra_dice: list[int] = Field(default_factory=list, description="额外骰子面数列表", max_length=5)
+    status_effects: list[StatusEffect] = Field(default_factory=list, description="异常状态列表")
+    inventory: InventoryGrid = Field(default_factory=InventoryGrid, description="塔科夫式二维格子物品栏")
 
     def get_effective_attributes(self) -> Attributes:
-        # 计算应用异常状态后的有效属性
+        # 计算应用异常状态 + 背包携带道具加成后的有效属性
         effective_attrs = self.attributes.model_dump()
         for effect in self.status_effects:
             for attr, mod in effect.modifier.items():
+                if attr in effective_attrs:
+                    effective_attrs[attr] = max(0, min(100, effective_attrs[attr] + mod))
+        for placed in self.inventory.items:
+            for attr, mod in placed.item.modifiers.items():
                 if attr in effective_attrs:
                     effective_attrs[attr] = max(0, min(100, effective_attrs[attr] + mod))
         return Attributes(**effective_attrs)
@@ -81,3 +122,4 @@ class MapNode(BaseModel):
     neighbor_nodes: list[str] = Field(default_factory=list, description="相邻节点列表")
     enemy_ids: list[str] = Field(default_factory=list, description="战斗节点绑定的敌人ID列表")
     visited: bool = Field(default=False, description="是否已访问")
+    event_resolved: bool = Field(default=False, description="该节点强制事件/战斗是否已结束")

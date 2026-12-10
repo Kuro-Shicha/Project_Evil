@@ -184,3 +184,127 @@ def remove_world_template(world_id: str):
     if not delete_world_template(world_id):
         raise HTTPException(status_code=404, detail=f"未找到剧本: {world_id}")
     return {"status": "deleted", "world_id": world_id}
+
+
+# ==================== 物品栏 & 战利品拾取 ====================
+
+
+class GridPlaceRequest(BaseModel):
+    item_id: str
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    rotated: bool = False
+
+
+@router.post("/inventory/loot/place")
+def place_loot_into_inventory(req: GridPlaceRequest):
+    """从战利品弹窗拖拽道具放入物品栏格子"""
+    try:
+        snapshot = service.loot_place_item(
+            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
+        )
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/inventory/move")
+def move_item_in_inventory(req: GridPlaceRequest):
+    """在物品栏格子内拖拽移动或旋转物品"""
+    try:
+        snapshot = service.move_inventory_item(
+            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
+        )
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/inventory/items/{item_id}")
+def delete_item_from_inventory(item_id: str):
+    """删除/丢弃物品栏中的物品"""
+    try:
+        snapshot = service.delete_inventory_item(item_id=item_id)
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/inventory/loot/{item_id}")
+def discard_single_loot(item_id: str):
+    """丢弃单件待拾取战利品"""
+    return {"snapshot": service.discard_pending_loot(item_id=item_id)}
+
+
+@router.post("/inventory/loot/clear")
+def clear_all_pending_loot():
+    """放弃剩余全部待拾取战利品"""
+    return {"snapshot": service.discard_pending_loot(item_id=None)}
+
+
+@router.get("/items/catalog")
+def list_generated_items(world_id: str | None = None):
+    """查看由 LLM 动态生成并持久化在数据库中的道具图鉴"""
+    return {"items": store.list_catalog_items(world_id=world_id)}
+
+
+# ==================== 塔科夫式物品栏 & 战利品拾取 ====================
+
+
+class GridPlaceRequest(BaseModel):
+    item_id: str
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    rotated: bool = False
+
+
+@router.post("/inventory/loot/place")
+def place_loot_into_inventory(req: GridPlaceRequest):
+    """从战利品弹窗拖拽道具放入物品栏格子"""
+    try:
+        snapshot = service.loot_place_item(
+            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
+        )
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/inventory/move")
+def move_item_in_inventory(req: GridPlaceRequest):
+    """在物品栏格子内拖拽移动或旋转物品"""
+    try:
+        snapshot = service.move_inventory_item(
+            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
+        )
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/inventory/items/{item_id}")
+def delete_item_from_inventory(item_id: str):
+    """删除/丢弃物品栏中的物品"""
+    try:
+        snapshot = service.delete_inventory_item(item_id=item_id)
+        return {"snapshot": snapshot}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/inventory/loot/{item_id}")
+def discard_single_loot(item_id: str):
+    """丢弃单件待拾取战利品"""
+    return {"snapshot": service.discard_pending_loot(item_id=item_id)}
+
+
+@router.post("/inventory/loot/clear")
+def clear_all_pending_loot():
+    """放弃剩余全部待拾取战利品"""
+    return {"snapshot": service.discard_pending_loot(item_id=None)}
+
+
+@router.get("/items/catalog")
+def list_generated_items(world_id: str | None = None):
+    """查看由 LLM 动态生成并持久化在数据库中的道具图鉴"""
+    return {"items": store.list_catalog_items(world_id=world_id)}

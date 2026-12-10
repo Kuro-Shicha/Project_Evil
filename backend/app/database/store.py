@@ -72,6 +72,26 @@ class LLMConfigRow(Base):
     is_active: Mapped[bool] = mapped_column(default=False)
 
 
+class ItemCatalogRow(Base):
+    """由 LLM 动态生成并按世界观持久化的道具库（不随单局 reset 删除）"""
+
+    __tablename__ = "item_catalog"
+
+    item_id: Mapped[str] = mapped_column(String, primary_key=True)
+    world_id: Mapped[str] = mapped_column(String, index=True)
+    rarity: Mapped[str] = mapped_column(String, default="common")
+    data: Mapped[dict] = mapped_column(JSON)
+
+
+class AppSettingRow(Base):
+    """全局持久化设置（如自定义 DM 叙事提示词，不随单局 reset 删除）"""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[str] = mapped_column(String, default="")
+
+
 # ==================== Mapper / Repository ====================
 
 
@@ -340,292 +360,46 @@ class GameStore:
                     session.commit()
             return True
 
+    # ---------- ItemCatalog CRUD ----------
 
-if __name__ == "__main__":
-    from app.core.models import Attributes, NodeType
-
-    store = GameStore("sqlite:///:memory:")
-
-    # 1. 测试 WorldState
-    store.save_world(version=0, action_count=0, current_node_id="town_1")
-    assert store.get_world() == {"version": 0, "action_count": 0, "current_node_id": "town_1"}
-
-    # 2. 测试 Entity 增/查/改
-    attrs = Attributes.from_player_allocation(strength=20, dexterity=20, fortune=20)
-    player = Entity(
-        entity_id="player_1",
-        name="艾伦",
-        is_player=True,
-        attributes=attrs,
-        hp=80,
-        max_hp=80,
-        mp=40,
-        max_mp=40,
-    )
-    store.save_entity(player)
-    loaded = store.get_entity("player_1")
-    assert loaded == player
-
-    player.hp = 65
-    store.save_entity(player)
-    assert store.get_entity("player_1").hp == 65
-
-    # 3. 测试 MapNode（含枚举序列化与反序列化）
-    town = MapNode(
-        node_id="town_1",
-        node_name="灰烬酒馆",
-        node_type=NodeType.TOWN,
-        difficulty=0,
-        neighbor_nodes=["event_1"],
-        visited=True,
-    )
-    store.save_node(town)
-    assert store.get_node("town_1") == town
-
-    # 4. 测试 GameEvent
-    store.append_event(version=1, event_type="move", payload={"to": "event_1"})
-    assert len(store.list_events()) == 1
-
-    print("GameStore 全部 CRUD 自测通过！")
-
-
-    def list_entities(self, is_player: bool | None = None) -> list[Entity]:
-        with Session(self.engine) as session:
-            stmt = select(EntityRow)
-            if is_player is not None:
-                stmt = stmt.where(EntityRow.is_player == is_player)
-            rows = session.scalars(stmt).all()
-            return [Entity.model_validate(r.data) for r in rows]
-
-    def delete_entity(self, entity_id: str) -> bool:
-        with Session(self.engine) as session:
-            row = session.get(EntityRow, entity_id)
-            if row is None:
-                return False
-            session.delete(row)
-            session.commit()
-            return True
-
-    # ---------- MapNode CRUD ----------
-
-    def save_node(self, node: MapNode) -> None:
+    def save_catalog_item(self, world_id: str, item_data: dict[str, Any]) -> dict[str, Any]:
         with Session(self.engine) as session:
             session.merge(
-                MapNodeRow(
-                    node_id=node.node_id,
-                    data=node.model_dump(mode="json"),
+                ItemCatalogRow(
+                    item_id=item_data["item_id"],
+                    world_id=world_id,
+                    rarity=item_data.get("rarity", "common"),
+                    data=item_data,
                 )
             )
             session.commit()
+        return item_data
 
-    def get_node(self, node_id: str) -> MapNode | None:
+    def list_catalog_items(self, world_id: str | None = None) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
-            row = session.get(MapNodeRow, node_id)
-            return MapNode.model_validate(row.data) if row else None
-
-    def list_nodes(self) -> list[MapNode]:
-        with Session(self.engine) as session:
-            rows = session.scalars(select(MapNodeRow)).all()
-            return [MapNode.model_validate(r.data) for r in rows]
-
-    # ---------- GameEvent CRUD ----------
-
-    def append_event(self, version: int, event_type: str, payload: dict[str, Any]) -> None:
-        with Session(self.engine) as session:
-            session.add(
-                GameEventRow(
-                    version=version,
-                    event_type=event_type,
-                    payload=payload,
-                )
-            )
-            session.commit()
-
-    def list_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        with Session(self.engine) as session:
-            stmt = select(GameEventRow).order_by(GameEventRow.version.asc()).limit(limit)
+            stmt = select(ItemCatalogRow)
+            if world_id:
+                stmt = stmt.where(ItemCatalogRow.world_id == world_id)
             rows = session.scalars(stmt).all()
-            return [
-                {
-                    "id": r.id,
-                    "version": r.version,
-                    "event_type": r.event_type,
-                    "payload": r.payload,
-                }
-                for r in rows
-            ]
-
-    # ---------- CharacterProfile CRUD ----------
-
-    def save_character_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
-        with Session(self.engine) as session:
-            session.merge(
-                CharacterProfileRow(
-                    profile_id=profile["profile_id"],
-                    name=profile["name"],
-                    data=profile,
-                )
-            )
-            session.commit()
-        return profile
-
-    def get_character_profile(self, profile_id: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.get(CharacterProfileRow, profile_id)
-            return row.data if row else None
-
-    def list_character_profiles(self) -> list[dict[str, Any]]:
-        with Session(self.engine) as session:
-            rows = session.scalars(select(CharacterProfileRow)).all()
             return [r.data for r in rows]
 
-    def delete_character_profile(self, profile_id: str) -> bool:
+    # ---------- AppSetting CRUD ----------
+
+    def get_setting(self, key: str) -> str | None:
         with Session(self.engine) as session:
-            row = session.get(CharacterProfileRow, profile_id)
-            if row is None:
-                return False
-            session.delete(row)
+            row = session.get(AppSettingRow, key)
+            return row.value if row else None
+
+    def set_setting(self, key: str, value: str) -> str:
+        with Session(self.engine) as session:
+            session.merge(AppSettingRow(key=key, value=value))
             session.commit()
-            return True
+        return value
 
-    # ---------- LLMConfig CRUD ----------
-
-    def save_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    def delete_setting(self, key: str) -> None:
         with Session(self.engine) as session:
-            if cfg.get("is_active"):
-                for other in session.scalars(select(LLMConfigRow)).all():
-                    other.is_active = False
-            session.merge(
-                LLMConfigRow(
-                    config_id=cfg["config_id"],
-                    name=cfg["name"],
-                    base_url=cfg["base_url"],
-                    model=cfg["model"],
-                    api_key=cfg.get("api_key", ""),
-                    temperature=float(cfg.get("temperature", 0.7)),
-                    is_active=bool(cfg.get("is_active", False)),
-                )
-            )
-            session.commit()
-        return self.get_llm_config(cfg["config_id"]) or cfg
+            row = session.get(AppSettingRow, key)
+            if row is not None:
+                session.delete(row)
+                session.commit()
 
-    def get_llm_config(self, config_id: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.get(LLMConfigRow, config_id)
-            if row is None:
-                return None
-            return {
-                "config_id": row.config_id,
-                "name": row.name,
-                "base_url": row.base_url,
-                "model": row.model,
-                "api_key": row.api_key,
-                "temperature": row.temperature,
-                "is_active": row.is_active,
-            }
-
-    def list_llm_configs(self) -> list[dict[str, Any]]:
-        with Session(self.engine) as session:
-            rows = session.scalars(select(LLMConfigRow)).all()
-            return [
-                {
-                    "config_id": r.config_id,
-                    "name": r.name,
-                    "base_url": r.base_url,
-                    "model": r.model,
-                    "api_key": r.api_key,
-                    "temperature": r.temperature,
-                    "is_active": r.is_active,
-                }
-                for r in rows
-            ]
-
-    def get_active_llm_config(self) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            row = session.scalars(
-                select(LLMConfigRow).where(LLMConfigRow.is_active.is_(True))
-            ).first()
-            if row is None:
-                return None
-            return {
-                "config_id": row.config_id,
-                "name": row.name,
-                "base_url": row.base_url,
-                "model": row.model,
-                "api_key": row.api_key,
-                "temperature": row.temperature,
-                "is_active": row.is_active,
-            }
-
-    def activate_llm_config(self, config_id: str) -> dict[str, Any] | None:
-        with Session(self.engine) as session:
-            target = session.get(LLMConfigRow, config_id)
-            if target is None:
-                return None
-            for r in session.scalars(select(LLMConfigRow)).all():
-                r.is_active = r.config_id == config_id
-            session.commit()
-        return self.get_llm_config(config_id)
-
-    def delete_llm_config(self, config_id: str) -> bool:
-        with Session(self.engine) as session:
-            row = session.get(LLMConfigRow, config_id)
-            if row is None:
-                return False
-            was_active = row.is_active
-            session.delete(row)
-            session.commit()
-            if was_active:
-                first_left = session.scalars(select(LLMConfigRow)).first()
-                if first_left is not None:
-                    first_left.is_active = True
-                    session.commit()
-            return True
-
-
-if __name__ == "__main__":
-    from app.core.models import Attributes, NodeType
-
-    store = GameStore("sqlite:///:memory:")
-
-    # 1. 测试 WorldState
-    store.save_world(version=0, action_count=0, current_node_id="town_1")
-    assert store.get_world() == {"version": 0, "action_count": 0, "current_node_id": "town_1"}
-
-    # 2. 测试 Entity 增/查/改
-    attrs = Attributes.from_player_allocation(strength=20, dexterity=20, fortune=20)
-    player = Entity(
-        entity_id="player_1",
-        name="艾伦",
-        is_player=True,
-        attributes=attrs,
-        hp=80,
-        max_hp=80,
-        mp=40,
-        max_mp=40,
-    )
-    store.save_entity(player)
-    loaded = store.get_entity("player_1")
-    assert loaded == player
-
-    player.hp = 65
-    store.save_entity(player)
-    assert store.get_entity("player_1").hp == 65
-
-    # 3. 测试 MapNode（含枚举序列化与反序列化）
-    town = MapNode(
-        node_id="town_1",
-        node_name="灰烬酒馆",
-        node_type=NodeType.TOWN,
-        difficulty=0,
-        neighbor_nodes=["event_1"],
-        visited=True,
-    )
-    store.save_node(town)
-    assert store.get_node("town_1") == town
-
-    # 4. 测试 GameEvent
-    store.append_event(version=1, event_type="move", payload={"to": "event_1"})
-    assert len(store.list_events()) == 1
-
-    print("GameStore 全部 CRUD 自测通过！")

@@ -30,6 +30,32 @@ export interface StatusEffect {
   duration: number
 }
 
+export type ItemRarity = 'common' | 'rare' | 'epic'
+
+export interface Item {
+  item_id: string
+  name: string
+  description: string
+  rarity: ItemRarity
+  width: number
+  height: number
+  modifiers: Record<string, number>
+}
+
+export interface PlacedItem {
+  item: Item
+  x: number
+  y: number
+  rotated: boolean
+}
+
+export interface InventoryGrid {
+  cols: number
+  rows: number
+  items: PlacedItem[]
+  pending_loot: Item[]
+}
+
 export interface Entity {
   entity_id: string
   name: string
@@ -43,6 +69,7 @@ export interface Entity {
   is_alive: boolean
   extra_dice: number[]
   status_effects: StatusEffect[]
+  inventory?: InventoryGrid
 }
 
 export interface MapNode {
@@ -124,12 +151,15 @@ export interface NodeSummary {
   difficulty: number
   neighbor_nodes: string[]
   visited: boolean
+  event_resolved?: boolean
 }
 
 export interface GameSnapshot {
   world: WorldState
   world_meta?: WorldMeta
   current_node: MapNode | null
+  can_move?: boolean
+  move_lock_reason?: string | null
   neighbors: NeighborInfo[]
   all_nodes?: NodeSummary[]
   node_enemies: Entity[]
@@ -246,4 +276,25 @@ export const OUTCOME_META: Record<
 export const COMBO_LABELS: Record<string, string> = {
   all_same: '全同点（豹子）',
   sequence: '三连顺子',
+}
+
+export const RARITY_META: Record<
+  ItemRarity,
+  { label: string; cardClass: string; badgeClass: string }
+> = {
+  common: {
+    label: '普通',
+    cardClass: 'border-stone-500/70 bg-stone-800/90 text-stone-100',
+    badgeClass: 'bg-stone-700/80 text-stone-300',
+  },
+  rare: {
+    label: '稀有',
+    cardClass: 'border-sky-400/70 bg-sky-950/85 text-sky-100',
+    badgeClass: 'bg-sky-500/25 text-sky-200',
+  },
+  epic: {
+    label: '史诗',
+    cardClass: 'border-amber-400/80 bg-amber-950/85 text-amber-100',
+    badgeClass: 'bg-amber-500/25 text-amber-200',
+  },
 }

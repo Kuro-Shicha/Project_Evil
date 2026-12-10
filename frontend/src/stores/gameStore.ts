@@ -2,15 +2,21 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import {
   activateLLMConfig,
+  clearPendingLoot,
   createCharacter,
   createLLMConfig,
   deleteCharacter,
+  deleteInventoryItem,
   deleteLLMConfig,
   deleteWorldTemplate,
+  discardLootItem,
   fetchCharacters,
   fetchLLMConfigs,
   fetchSnapshot,
+  fetchSuggestions,
   fetchWorlds,
+  moveInventoryItem,
+  placeLootItem,
   resetGame,
   startNewGame,
   streamAction,
@@ -23,6 +29,7 @@ import type {
   CharacterProfile,
   FeedItem,
   GameSnapshot,
+  Item,
   LLMConfigItem,
   WorldTemplateSummary,
 } from '../types/game'
@@ -44,9 +51,19 @@ export const useGameStore = defineStore('game', () => {
   const llmConfigs = ref<LLMConfigItem[]>([])
 
   const feed = ref<FeedItem[]>([])
+  const suggestions = ref<string[]>([])
+  const isLoadingSuggestions = ref(false)
   const isStreaming = ref(false)
   const isLoading = ref(false)
   const connectionError = ref<string | null>(null)
+  const inventoryError = ref<string | null>(null)
+
+  // 共享拖拽状态：支持从战利品弹窗拖入背包格子 + 拖拽中按 R 键旋转
+  const draggingItem = ref<{
+    source: 'loot' | 'inventory'
+    item: Item
+    rotated: boolean
+  } | null>(null)
 
   const activeLLM = computed(
     () => llmConfigs.value.find((c) => c.is_active) ?? null,
@@ -171,7 +188,96 @@ export const useGameStore = defineStore('game', () => {
     await loadLLMConfigs()
   }
 
+  // ---------- 塔科夫物品栏 & 战利品 ----------
+
+  function setDragging(
+    payload: { source: 'loot' | 'inventory'; item: Item; rotated: boolean } | null,
+  ) {
+    draggingItem.value = payload
+    if (payload) inventoryError.value = null
+  }
+
+  function toggleDraggingRotate() {
+    if (draggingItem.value) {
+      draggingItem.value = {
+        ...draggingItem.value,
+        rotated: !draggingItem.value.rotated,
+      }
+    }
+  }
+
+  async function dropItemToGrid(x: number, y: number) {
+    const drag = draggingItem.value
+    if (!drag) return
+    inventoryError.value = null
+    try {
+      if (drag.source === 'loot') {
+        snapshot.value = await placeLootItem({
+          item_id: drag.item.item_id,
+          x,
+          y,
+          rotated: drag.rotated,
+        })
+      } else {
+        snapshot.value = await moveInventoryItem({
+          item_id: drag.item.item_id,
+          x,
+          y,
+          rotated: drag.rotated,
+        })
+      }
+    } catch (err) {
+      inventoryError.value = err instanceof Error ? err.message : '无法放置在此处'
+    } finally {
+      draggingItem.value = null
+    }
+  }
+
+  async function rotatePlacedItem(itemId: string, x: number, y: number, currentRotated: boolean) {
+    inventoryError.value = null
+    try {
+      snapshot.value = await moveInventoryItem({
+        item_id: itemId,
+        x,
+        y,
+        rotated: !currentRotated,
+      })
+    } catch (err) {
+      inventoryError.value = err instanceof Error ? err.message : '旋转失败（空间不足）'
+    }
+  }
+
+  async function deleteItem(itemId: string) {
+    inventoryError.value = null
+    try {
+      snapshot.value = await deleteInventoryItem(itemId)
+    } catch (err) {
+      inventoryError.value = err instanceof Error ? err.message : '删除失败'
+    }
+  }
+
+  async function discardLoot(itemId: string) {
+    inventoryError.value = null
+    snapshot.value = await discardLootItem(itemId)
+  }
+
+  async function clearLoot() {
+    inventoryError.value = null
+    snapshot.value = await clearPendingLoot()
+  }
+
   // ---------- 冒险流转 ----------
+
+  async function refreshSuggestions(recentNarrative = '') {
+    isLoadingSuggestions.value = true
+    try {
+      suggestions.value = await fetchSuggestions(recentNarrative)
+    } catch {
+      suggestions.value = []
+    } finally {
+      isLoadingSuggestions.value = false
+    }
+  }
 
   async function startAdventureWithProfile(worldId: string, characterId: string) {
     isLoading.value = true
@@ -185,7 +291,7 @@ export const useGameStore = defineStore('game', () => {
         {
           id: `start-${Date.now()}`,
           role: 'system',
-          text: `已载入剧本《${meta?.title ?? worldId}》 · 冒险者「${playerName}」启程！目标：${meta?.goal ?? ''}`,
+          text: `已载入《${meta?.title ?? worldId}》，角色：${playerName}。目标：${meta?.goal ?? ''}`,
           timestamp: nowTime(),
         },
       ]
@@ -198,6 +304,7 @@ export const useGameStore = defineStore('game', () => {
         })
       }
       activeView.value = 'play'
+      void refreshSuggestions(res.snapshot.current_node?.description ?? '')
     } finally {
       isLoading.value = false
     }
@@ -205,6 +312,10 @@ export const useGameStore = defineStore('game', () => {
 
   function continueAdventure() {
     activeView.value = 'play'
+    if (suggestions.value.length === 0) {
+      const lastDm = [...feed.value].reverse().find((i) => i.role === 'dm')
+      void refreshSuggestions(lastDm?.text ?? '')
+    }
   }
 
   function backToHome() {
@@ -235,6 +346,7 @@ export const useGameStore = defineStore('game', () => {
           timestamp: nowTime(),
         })
       }
+      void refreshSuggestions(res.snapshot.current_node?.description ?? '')
     } catch (err) {
       connectionError.value = err instanceof Error ? err.message : '重置失败'
     } finally {
@@ -288,6 +400,9 @@ export const useGameStore = defineStore('game', () => {
         onSnapshot(newSnap) {
           snapshot.value = newSnap
         },
+        onSuggestions(list) {
+          suggestions.value = list
+        },
         onDone() {
           const item = getDmItem()
           if (item) item.streaming = false
@@ -308,7 +423,7 @@ export const useGameStore = defineStore('game', () => {
       if (item) {
         item.streaming = false
         item.ruleError = msg
-        if (!item.text) item.text = '与地下城主（后端服务）的连接中断。'
+        if (!item.text) item.text = '后端连接中断。'
       }
     } finally {
       const item = getDmItem()
@@ -325,10 +440,15 @@ export const useGameStore = defineStore('game', () => {
     llmConfigs,
     activeLLM,
     feed,
+    suggestions,
+    isLoadingSuggestions,
     isStreaming,
     isLoading,
     connectionError,
+    inventoryError,
+    draggingItem,
     bootstrap,
+    refreshSuggestions,
     loadWorlds,
     loadCharacters,
     loadLLMConfigs,
@@ -339,6 +459,13 @@ export const useGameStore = defineStore('game', () => {
     saveLLM,
     switchLLM,
     removeLLM,
+    setDragging,
+    toggleDraggingRotate,
+    dropItemToGrid,
+    rotatePlacedItem,
+    deleteItem,
+    discardLoot,
+    clearLoot,
     startAdventureWithProfile,
     continueAdventure,
     backToHome,

@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -39,11 +39,25 @@ PLANNER_PROMPT = """你是一个 TRPG 规则路由助手（DM 裁判）。
 严禁编造任何骰点或伤害数值。只返回合法 JSON。
 """
 
-NARRATOR_PROMPT = """你是一位暗黑奇幻风格的 TRPG 地下城主（DM）。
-要求：
-1. 严格依据系统给出的【真实执行结果】与【当前节点状态】进行 60~130 字的中文叙事。
-2. 绝不篡改骰点、伤害、血量或生死状态；若动作被规则拦截，如实向玩家说明原因。
-3. 让玩家能清晰感受到当前节点的类型氛围（城镇安全区 / 开放式事件困境 / 紧张的战斗遭遇），不要强行给出死板菜单，鼓励玩家自由发挥。
+NARRATOR_PROMPT = """你是 TRPG 主持人，负责根据【真实执行结果】与【当前节点状态】用中文写出本回合发生的事实。
+
+写作要求（严格遵守）：
+1. 忠实反映真实骰点、伤害、血量和生死结果，绝不篡改数值；若动作被规则拦截，直接说明原因。
+2. 只写具体动作、物理细节和环境反馈（声音、触感、动作结果），用短句，控制在 50~110 字。
+3. 禁用以下 AI 套话与腔调：
+   - 禁止“仿佛”“宛如”“似乎在诉说”“空气凝固”“寒意顺着脊背”“命运”“未知的挑战”等浮夸修辞；
+   - 禁止“不仅……而且……”“然而”“与此同时”“值得注意的是”等论文/翻译腔连接词；
+   - 禁止在结尾向玩家反问（如“你接下来打算怎么办？”）、禁止总结升华、禁止列选项。
+4. 交代完本回合的直接后果就干脆结束。
+"""
+
+SUGGESTION_PROMPT = """根据【当前世界观、节点状态、是否允许移动(can_move)、相邻节点、存活敌人、背包物品与最近叙事】，给出 3 条不同思路的玩家参考行动。
+
+规则：
+1. can_move 为 false 时，3 条必须都针对解决当前事件或敌人，禁止建议离开当前节点。
+2. can_move 为 true 时，可包含 1 条当前场景交互 + 1~2 条前往相邻区域的行动。
+3. 每条 6~16 个字，口语、直接写具体动作（如“撬开铁箱”“绕到背后砍一刀”“去迷雾森林”），禁止“我试图谨慎地……”这类翻译腔。
+4. 只输出严格 JSON 字符串数组，不要加 markdown 代码块。
 """
 
 
@@ -61,7 +75,31 @@ class GameState(TypedDict, total=False):
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 DB_PATH = BACKEND_DIR / "data" / "game.db"
 store = GameStore(f"sqlite:///{DB_PATH.as_posix()}")
-service = GameService(store)
+
+
+def _get_llm() -> ChatOpenAI:
+    """动态读取当前激活的 LLM 配置（前端热切换后立即生效，无需重启后端）"""
+    active = store.get_active_llm_config()
+    if active is not None and active.get("api_key", "").strip():
+        return ChatOpenAI(
+            api_key=active["api_key"],
+            base_url=active["base_url"],
+            model=active["model"],
+            temperature=float(active.get("temperature", 0.7)),
+        )
+
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("未检测到可用 LLM 配置，请在主界面的「LLM 模型配置」中添加并激活一个模型")
+    return ChatOpenAI(
+        api_key=api_key,
+        base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
+        model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
+        temperature=0.7,
+    )
+
+
+service = GameService(store, llm_provider=_get_llm)
 try:
     if store.get_world() is None:
         service.init_demo_world()
@@ -123,35 +161,48 @@ def _emit_stream(payload: dict) -> None:
         pass
 
 
-def _get_llm() -> ChatOpenAI:
-    """动态读取当前激活的 LLM 配置（前端热切换后立即生效，无需重启后端）"""
-    active = store.get_active_llm_config()
-    if active is not None and active.get("api_key", "").strip():
-        return ChatOpenAI(
-            api_key=active["api_key"],
-            base_url=active["base_url"],
-            model=active["model"],
-            temperature=float(active.get("temperature", 0.7)),
-        )
-
-    api_key = os.getenv("LLM_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("未检测到可用 LLM 配置，请在主界面的「LLM 模型配置」中添加并激活一个模型")
-    return ChatOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
-        model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
-        temperature=0.7,
-    )
-
-
-def _parse_json(raw: str) -> dict:
+def _parse_json(raw: str) -> Any:
     """清理模型偶发输出的 ```json 代码块围栏并解析"""
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
         text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
     return json.loads(text)
+
+
+def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> list[str]:
+    """根据当前世界上下文与最新叙事，由 LLM 动态生成 3 条行动灵感"""
+    llm = _get_llm()
+    player = snapshot.get("player") or {}
+    inv_items = [
+        p["item"]["name"]
+        for p in ((player.get("inventory") or {}).get("items") or [])
+    ]
+    payload = {
+        "world_meta": snapshot.get("world_meta"),
+        "current_node": snapshot.get("current_node"),
+        "can_move": snapshot.get("can_move", True),
+        "move_lock_reason": snapshot.get("move_lock_reason"),
+        "neighbors": snapshot.get("neighbors", []),
+        "alive_enemies": [
+            {"name": e["name"], "hp": e["hp"], "max_hp": e["max_hp"]}
+            for e in (snapshot.get("node_enemies") or [])
+            if e.get("is_alive")
+        ],
+        "player_hp": f"{player.get('hp', 0)}/{player.get('max_hp', 0)}",
+        "inventory_items": inv_items,
+        "recent_narrative": recent_narrative[-300:] if recent_narrative else "",
+    }
+    resp = llm.invoke(
+        [
+            SystemMessage(content=SUGGESTION_PROMPT),
+            HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+        ]
+    )
+    parsed = _parse_json(str(resp.content))
+    if isinstance(parsed, list):
+        return [str(x).strip() for x in parsed if str(x).strip()][:4]
+    return []
 
 
 def _format_status_header(snapshot: dict) -> str:
@@ -263,13 +314,22 @@ def execute_node(state: GameState) -> dict:
     }
 
 
+def get_active_narrator_prompt() -> str:
+    """读取用户自定义的 DM 叙事提示词（未设置时返回系统默认提示词）"""
+    custom = store.get_setting("narrator_prompt")
+    if custom and custom.strip():
+        return custom.strip()
+    return NARRATOR_PROMPT
+
+
 def narrate_node(state: GameState) -> dict:
     """由 LLM 结合当前剧本背景 + 状态栏 + 真实裁决结果流式生成叙事"""
     header = _format_status_header(state["snapshot"])
     llm = _get_llm()
     world_meta = state["snapshot"].get("world_meta") or {}
+    base_narrator_prompt = get_active_narrator_prompt()
     dynamic_system_prompt = (
-        f"{NARRATOR_PROMPT}\n\n"
+        f"{base_narrator_prompt}\n\n"
         f"【当前世界观背景】({world_meta.get('genre', '暗黑奇幻')} · {world_meta.get('title', '')})\n"
         f"{world_meta.get('background_prompt', '')}\n"
         f"【本局游戏目标】{world_meta.get('goal', '')}"
@@ -310,16 +370,3 @@ builder.add_edge("narrate", END)
 
 graph = builder.compile()
 
-
-if __name__ == "__main__":
-    print("=== AI-TRPG 自由探索终端（输入 quit 退出）===")
-    print(_format_status_header(service.get_snapshot()))
-    print(service.get_snapshot()["current_node"]["description"])
-    while True:
-        cmd = input("\n你想做什么？> ").strip()
-        if cmd.lower() in ("quit", "exit", "q"):
-            break
-        if not cmd:
-            continue
-        out = graph.invoke({"user_input": cmd})
-        print("\n" + out["reply"])

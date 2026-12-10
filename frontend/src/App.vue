@@ -2,6 +2,7 @@
 import { AlertTriangle } from 'lucide-vue-next'
 import { onMounted } from 'vue'
 import CharacterPanel from './components/CharacterPanel.vue'
+import LootModal from './components/LootModal.vue'
 import NarrativeFeed from './components/NarrativeFeed.vue'
 import NodeMap from './components/NodeMap.vue'
 import HomeHub from './components/home/HomeHub.vue'
@@ -45,5 +46,7 @@ onMounted(() => {
         <NarrativeFeed />
       </main>
     </div>
+    <!-- 战利品拾取弹窗（支持拖拽放入塔科夫格子） -->
+    <LootModal />
   </div>
 </template>

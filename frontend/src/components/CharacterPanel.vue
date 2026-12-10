@@ -11,6 +11,7 @@ import {
 import { computed } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import { ATTR_LABELS, type AttrKey } from '../types/game'
+import TarkovInventory from './TarkovInventory.vue'
 
 const store = useGameStore()
 const player = computed(() => store.snapshot?.player ?? null)
@@ -191,6 +192,11 @@ function attrDelta(key: AttrKey): number {
       </div>
     </div>
 
+    <!-- 塔科夫式战术物品栏（常驻整理与删除） -->
+    <div v-if="player?.inventory" class="border-t border-stone-800/80 pt-3">
+      <TarkovInventory :cell-size="42" :compact="true" />
+    </div>
+
     <!-- 异常状态 -->
     <div v-if="player" class="mt-auto space-y-2 border-t border-stone-800/80 pt-3">
       <span class="flex items-center gap-1.5 text-xs font-semibold text-stone-400">
@@ -198,7 +204,7 @@ function attrDelta(key: AttrKey): number {
         当前异常状态
       </span>
       <div v-if="player.status_effects.length === 0" class="text-xs text-stone-500">
-        无异常状态，精神饱满。
+        无
       </div>
       <div v-else class="flex flex-wrap gap-1.5">
         <div
