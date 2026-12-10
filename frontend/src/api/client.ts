@@ -4,6 +4,7 @@ import type {
   FeedItem,
   GameSnapshot,
   LLMConfigItem,
+  MapGenConfig,
   RagHit,
   TurnResultPayload,
   WorldTemplateDetail,
@@ -65,6 +66,8 @@ export async function startNewGame(payload: {
   character_id?: string
   player_name?: string
   allocation?: Record<string, number>
+  use_random_map?: boolean
+  map_config?: MapGenConfig
 }): Promise<{ status: string; snapshot: GameSnapshot }> {
   const resp = await fetch('/api/game/new', {
     method: 'POST',

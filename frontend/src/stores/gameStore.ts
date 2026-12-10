@@ -34,6 +34,7 @@ import type {
   GameSnapshot,
   Item,
   LLMConfigItem,
+  MapGenConfig,
   TurnResultPayload,
   WorldTemplateSummary,
 } from '../types/game'
@@ -315,11 +316,20 @@ export const useGameStore = defineStore('game', () => {
     }
   }
 
-  async function startAdventureWithProfile(worldId: string, characterId: string) {
+  async function startAdventureWithProfile(
+    worldId: string,
+    characterId: string,
+    mapConfig?: MapGenConfig,
+  ) {
     isLoading.value = true
     connectionError.value = null
     try {
-      const res = await startNewGame({ world_id: worldId, character_id: characterId })
+      const res = await startNewGame({
+        world_id: worldId,
+        character_id: characterId,
+        use_random_map: true,
+        map_config: mapConfig,
+      })
       snapshot.value = res.snapshot
       const meta = res.snapshot.world_meta
       const playerName = res.snapshot.player?.name ?? '冒险者'

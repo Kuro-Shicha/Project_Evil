@@ -6,12 +6,14 @@ import {
   FileText,
   Globe2,
   Play,
+  Sliders,
   Sparkles,
   Swords,
   Users,
 } from 'lucide-vue-next'
-import { computed, ref, watchEffect } from 'vue'
+import { computed, ref, watch, watchEffect } from 'vue'
 import { useGameStore } from '../../stores/gameStore'
+import type { MapGenConfig } from '../../types/game'
 import CharacterManager from './CharacterManager.vue'
 import LLMManager from './LLMManager.vue'
 import PromptManager from './PromptManager.vue'
@@ -25,6 +27,58 @@ const activeTab = ref<HomeTab>('start')
 const selectedCharacterId = ref('')
 const selectedWorldId = ref('')
 const startError = ref<string | null>(null)
+
+// 玩家开局可自定义调节的地图生成参数
+const mapNumLayers = ref(5)
+const mapMinNodes = ref(2)
+const mapMaxNodes = ref(3)
+const mapEnemyStrength = ref(1.0)
+const mapWeightTown = ref(15)
+const mapWeightEvent = ref(42)
+const mapWeightCombat = ref(43)
+
+const mapTotalWeight = computed(() =>
+  Math.max(1, mapWeightTown.value + mapWeightEvent.value + mapWeightCombat.value),
+)
+const mapStrengthLabel = computed(() => {
+  const v = mapEnemyStrength.value
+  if (v <= 0.75) return '轻松'
+  if (v <= 1.1) return '标准'
+  if (v <= 1.45) return '困难'
+  return '噩梦'
+})
+
+watch(
+  () => store.worlds.find((w) => w.world_id === selectedWorldId.value)?.map_config,
+  (cfg) => {
+    if (!cfg) return
+    mapNumLayers.value = cfg.num_layers ?? 5
+    mapMinNodes.value = cfg.min_nodes_per_layer ?? 2
+    mapMaxNodes.value = cfg.max_nodes_per_layer ?? 3
+    mapEnemyStrength.value = cfg.enemy_strength ?? 1.0
+    mapWeightTown.value = Math.round((cfg.node_weights?.town ?? 0.15) * 100)
+    mapWeightEvent.value = Math.round((cfg.node_weights?.event ?? 0.42) * 100)
+    mapWeightCombat.value = Math.round((cfg.node_weights?.combat ?? 0.43) * 100)
+  },
+  { immediate: true },
+)
+
+function buildStartMapConfig(): MapGenConfig {
+  const minN = Math.max(1, Math.min(4, Math.round(mapMinNodes.value)))
+  const maxN = Math.max(minN, Math.min(4, Math.round(mapMaxNodes.value)))
+  const sum = Math.max(1, mapWeightTown.value + mapWeightEvent.value + mapWeightCombat.value)
+  return {
+    num_layers: Math.max(3, Math.min(8, Math.round(mapNumLayers.value))),
+    min_nodes_per_layer: minN,
+    max_nodes_per_layer: maxN,
+    enemy_strength: Number(Math.max(0.5, Math.min(2.0, mapEnemyStrength.value)).toFixed(2)),
+    node_weights: {
+      town: Number((mapWeightTown.value / sum).toFixed(3)),
+      event: Number((mapWeightEvent.value / sum).toFixed(3)),
+      combat: Number((mapWeightCombat.value / sum).toFixed(3)),
+    },
+  }
+}
 
 watchEffect(() => {
   if (!selectedCharacterId.value && store.characters.length > 0) {
@@ -62,7 +116,11 @@ async function handleStartNew() {
     return
   }
   try {
-    await store.startAdventureWithProfile(selectedWorldId.value, selectedCharacterId.value)
+    await store.startAdventureWithProfile(
+      selectedWorldId.value,
+      selectedCharacterId.value,
+      buildStartMapConfig(),
+    )
   } catch (err) {
     startError.value = err instanceof Error ? err.message : '开启新局失败'
   }
@@ -287,12 +345,145 @@ async function handleStartNew() {
                   </div>
                   <p class="mt-1.5 text-xs leading-relaxed text-[#988e7f]">{{ w.goal }}</p>
                   <div class="font-mono-rpg mt-3 flex items-center gap-2 text-[11px] text-[#7c7265]">
-                    <span>分层随机地图</span>
+                    <span>{{ w.map_config?.num_layers ?? 5 }} 层动态地图</span>
                     <span>·</span>
-                    <span>预设敌人 {{ w.enemy_count }}</span>
+                    <span>每层 {{ w.map_config?.min_nodes_per_layer ?? 2 }}~{{ w.map_config?.max_nodes_per_layer ?? 3 }} 节点</span>
+                    <span>·</span>
+                    <span>LLM 生成节点与敌人</span>
                   </div>
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- 3. 玩家自定义地图生成参数 -->
+          <div class="crpg-panel space-y-3.5 p-5">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#e2ceae]/12 pb-2.5">
+              <h3 class="font-serif-rpg flex items-center gap-2 text-sm font-bold text-[#ebcd91]">
+                <Sliders class="h-4 w-4 text-[#c8a05a]" />
+                3. 地图生成参数（节点与敌人由 LLM 按所选世界观动态生成）
+              </h3>
+              <span class="font-mono-rpg text-[11px] text-[#8a7f71]">
+                {{ mapNumLayers }} 层 · 每层 {{ mapMinNodes }}~{{ mapMaxNodes }} 节点 · 敌人强度 {{ mapEnemyStrength.toFixed(1) }}x
+              </span>
+            </div>
+
+            <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#9a8f80]">
+                  <span>地图层数</span>
+                  <strong class="font-mono-rpg text-[#ebcd91]">{{ mapNumLayers }} 层</strong>
+                </div>
+                <input
+                  v-model.number="mapNumLayers"
+                  type="range"
+                  min="3"
+                  max="8"
+                  step="1"
+                  class="w-full accent-[#c8a05a]"
+                />
+              </label>
+
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#9a8f80]">
+                  <span>每层最少节点</span>
+                  <strong class="font-mono-rpg text-[#ebcd91]">{{ mapMinNodes }} 个</strong>
+                </div>
+                <input
+                  v-model.number="mapMinNodes"
+                  type="range"
+                  min="1"
+                  max="4"
+                  step="1"
+                  class="w-full accent-[#c8a05a]"
+                  @input="mapMaxNodes = Math.max(mapMaxNodes, mapMinNodes)"
+                />
+              </label>
+
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#9a8f80]">
+                  <span>每层最多节点</span>
+                  <strong class="font-mono-rpg text-[#ebcd91]">{{ mapMaxNodes }} 个</strong>
+                </div>
+                <input
+                  v-model.number="mapMaxNodes"
+                  type="range"
+                  :min="mapMinNodes"
+                  max="4"
+                  step="1"
+                  class="w-full accent-[#c8a05a]"
+                />
+              </label>
+
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#9a8f80]">
+                  <span>敌人强度</span>
+                  <strong class="font-mono-rpg text-[#f3a8ae]">
+                    {{ mapEnemyStrength.toFixed(1) }}x ({{ mapStrengthLabel }})
+                  </strong>
+                </div>
+                <input
+                  v-model.number="mapEnemyStrength"
+                  type="range"
+                  min="0.5"
+                  max="2.0"
+                  step="0.1"
+                  class="w-full accent-[#cf535d]"
+                />
+              </label>
+            </div>
+
+            <div class="grid gap-4 border-t border-[#e2ceae]/10 pt-3 sm:grid-cols-3">
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#98d8b7]">
+                  <span>城镇/休整节点权重</span>
+                  <strong class="font-mono-rpg">
+                    {{ Math.round((mapWeightTown / mapTotalWeight) * 100) }}%
+                  </strong>
+                </div>
+                <input
+                  v-model.number="mapWeightTown"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  class="w-full accent-[#5aa882]"
+                />
+              </label>
+
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#e7ca94]">
+                  <span>奇遇/事件节点权重</span>
+                  <strong class="font-mono-rpg">
+                    {{ Math.round((mapWeightEvent / mapTotalWeight) * 100) }}%
+                  </strong>
+                </div>
+                <input
+                  v-model.number="mapWeightEvent"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  class="w-full accent-[#c59f60]"
+                />
+              </label>
+
+              <label class="space-y-1">
+                <div class="flex justify-between text-[11px] text-[#f3a8ae]">
+                  <span>战斗节点权重</span>
+                  <strong class="font-mono-rpg">
+                    {{ Math.round((mapWeightCombat / mapTotalWeight) * 100) }}%
+                  </strong>
+                </div>
+                <input
+                  v-model.number="mapWeightCombat"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  class="w-full accent-[#cf535d]"
+                />
+              </label>
             </div>
           </div>
 

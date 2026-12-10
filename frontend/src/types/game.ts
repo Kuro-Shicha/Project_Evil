@@ -143,12 +143,27 @@ export interface WorldState {
   current_node_id: string
 }
 
+export interface NodeWeightConfig {
+  town: number
+  event: number
+  combat: number
+}
+
+export interface MapGenConfig {
+  num_layers: number
+  min_nodes_per_layer: number
+  max_nodes_per_layer: number
+  node_weights: NodeWeightConfig
+  enemy_strength: number
+}
+
 export interface WorldMeta {
   world_id?: string
   title?: string
   genre?: string
   background_prompt?: string
   goal?: string
+  map_config?: MapGenConfig
 }
 
 export interface WorldTemplateSummary {
@@ -158,6 +173,7 @@ export interface WorldTemplateSummary {
   goal: string
   node_count: number
   enemy_count: number
+  map_config?: MapGenConfig
 }
 
 export interface WorldTemplateDetail {
@@ -166,9 +182,10 @@ export interface WorldTemplateDetail {
   genre: string
   background_prompt: string
   goal: string
-  start_node_id: string
-  nodes: MapNode[]
-  enemies: Entity[]
+  map_config?: MapGenConfig
+  start_node_id?: string | null
+  nodes?: MapNode[]
+  enemies?: Entity[]
 }
 
 export interface CharacterProfile {
