@@ -1,13 +1,24 @@
 from collections import deque
 import json
 from pathlib import Path
+import re
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.core.models import Entity, MapNode
 
 
 WORLDS_DIR = Path(__file__).resolve().parents[2] / "data" / "worlds"
+WORLD_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_world_id(world_id: str) -> str:
+    """严格校验 world_id，防止路径穿越攻击"""
+    if not isinstance(world_id, str) or not WORLD_ID_PATTERN.fullmatch(world_id):
+        raise ValueError(
+            "world_id 仅允许 1~64 位字母、数字、下划线或连字符，禁止包含路径分隔符或特殊字符"
+        )
+    return world_id
 
 
 class WorldTemplate(BaseModel):
@@ -21,6 +32,11 @@ class WorldTemplate(BaseModel):
     start_node_id: str = Field(..., description="起点节点ID")
     nodes: list[MapNode] = Field(..., min_length=1, description="地图节点列表")
     enemies: list[Entity] = Field(default_factory=list, description="剧本预设敌人列表")
+
+    @field_validator("world_id")
+    @classmethod
+    def _check_world_id(cls, value: str) -> str:
+        return validate_world_id(value)
 
 
 def validate_world_connectivity(template: WorldTemplate) -> None:
@@ -77,6 +93,7 @@ def load_world_template_from_file(path: Path) -> WorldTemplate:
 
 
 def load_world_template(world_id: str, worlds_dir: Path = WORLDS_DIR) -> WorldTemplate:
+    validate_world_id(world_id)
     for path in worlds_dir.glob("*.json"):
         tpl = load_world_template_from_file(path)
         if tpl.world_id == world_id:
@@ -87,9 +104,13 @@ def load_world_template(world_id: str, worlds_dir: Path = WORLDS_DIR) -> WorldTe
 def save_world_template(raw_data: dict, worlds_dir: Path = WORLDS_DIR) -> WorldTemplate:
     """校验并热加载持久化一个新的外部剧本 JSON"""
     tpl = WorldTemplate.model_validate(raw_data)
+    validate_world_id(tpl.world_id)
     validate_world_connectivity(tpl)
-    worlds_dir.mkdir(parents=True, exist_ok=True)
-    target = worlds_dir / f"{tpl.world_id}.json"
+    base_dir = worlds_dir.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    target = (base_dir / f"{tpl.world_id}.json").resolve()
+    if target.parent != base_dir:
+        raise ValueError("非法剧本路径：禁止写入剧本目录之外的位置")
     target.write_text(
         json.dumps(tpl.model_dump(mode="json"), ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -99,6 +120,7 @@ def save_world_template(raw_data: dict, worlds_dir: Path = WORLDS_DIR) -> WorldT
 
 def delete_world_template(world_id: str, worlds_dir: Path = WORLDS_DIR) -> bool:
     """删除指定的世界观剧本 JSON 文件"""
+    validate_world_id(world_id)
     for path in worlds_dir.glob("*.json"):
         try:
             tpl = load_world_template_from_file(path)

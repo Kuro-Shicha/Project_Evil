@@ -1,10 +1,16 @@
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Integer, String, create_engine, select
+from sqlalchemy import JSON, Integer, String, create_engine, event, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from app.core.models import Entity, MapNode
+
+
+class ConcurrencyError(RuntimeError):
+    """乐观锁版本冲突或并发写入冲突异常"""
 
 
 class Base(DeclarativeBase):
@@ -46,6 +52,20 @@ class GameEventRow(Base):
     version: Mapped[int] = mapped_column(Integer, unique=True, index=True)
     event_type: Mapped[str] = mapped_column(String, default="")
     payload: Mapped[dict] = mapped_column(JSON)
+
+
+class NarrativeLogRow(Base):
+    """持久化剧情与对话历史（随单局 reset 清空，F5 刷新不丢剧情，并作为 DM 短期记忆源）"""
+
+    __tablename__ = "narrative_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    role: Mapped[str] = mapped_column(String, default="dm")
+    text: Mapped[str] = mapped_column(String, default="")
+    rolls: Mapped[list] = mapped_column(JSON, default=list)
+    state_changes: Mapped[list] = mapped_column(JSON, default=list)
+    rule_error: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    timestamp: Mapped[str] = mapped_column(String, default="")
 
 
 class CharacterProfileRow(Base):
@@ -97,10 +117,20 @@ class AppSettingRow(Base):
 
 class GameStore:
     def __init__(self, db_url: str = "sqlite:///data/game.db"):
-        if db_url.startswith("sqlite:///") and db_url != "sqlite:///:memory:":
+        is_sqlite = db_url.startswith("sqlite:")
+        is_memory = db_url == "sqlite:///:memory:"
+        if db_url.startswith("sqlite:///") and not is_memory:
             db_file = Path(db_url.removeprefix("sqlite:///"))
             db_file.parent.mkdir(parents=True, exist_ok=True)
-        self.engine = create_engine(db_url)
+        connect_args = {"timeout": 15, "check_same_thread": False} if is_sqlite else {}
+        self.engine = create_engine(db_url, connect_args=connect_args)
+        if is_sqlite and not is_memory:
+            @event.listens_for(self.engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=15000")
+                cursor.close()
         Base.metadata.create_all(self.engine)
 
     def reset(self) -> None:
@@ -110,6 +140,7 @@ class GameStore:
             EntityRow.__table__,
             MapNodeRow.__table__,
             GameEventRow.__table__,
+            NarrativeLogRow.__table__,
         ]
         Base.metadata.drop_all(self.engine, tables=game_tables)
         Base.metadata.create_all(self.engine)
@@ -120,48 +151,75 @@ class GameStore:
         version: int,
         action_count: int,
         current_node_id: str,
+        expected_version: int | None = None,
         entities: list[Entity] | None = None,
         nodes: list[MapNode] | None = None,
         events: list[tuple[int, str, dict[str, Any]]] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> None:
-        """在同一 SQLite 事务中原子写入实体、节点、世界状态与事件日志，杜绝半完成状态"""
+        """在同一 SQLite 事务中原子写入实体、节点、世界状态与事件日志，支持乐观锁版本校验"""
         with Session(self.engine) as session:
-            existing = session.get(WorldStateRow, 1)
-            final_meta = meta if meta is not None else (existing.meta if existing else {})
-            for ent in entities or []:
-                session.merge(
-                    EntityRow(
-                        entity_id=ent.entity_id,
-                        is_player=ent.is_player,
-                        data=ent.model_dump(mode="json"),
+            try:
+                existing = session.get(WorldStateRow, 1)
+                final_meta = meta if meta is not None else (existing.meta if existing else {})
+
+                if expected_version is not None:
+                    res = session.execute(
+                        update(WorldStateRow)
+                        .where(
+                            WorldStateRow.id == 1,
+                            WorldStateRow.version == expected_version,
+                        )
+                        .values(
+                            version=version,
+                            action_count=action_count,
+                            current_node_id=current_node_id,
+                            meta=final_meta,
+                        )
                     )
-                )
-            for node in nodes or []:
-                session.merge(
-                    MapNodeRow(
-                        node_id=node.node_id,
-                        data=node.model_dump(mode="json"),
+                    if res.rowcount != 1:
+                        session.rollback()
+                        raise ConcurrencyError(
+                            f"世界状态版本冲突（期望 version={expected_version}），请刷新后重试"
+                        )
+                else:
+                    session.merge(
+                        WorldStateRow(
+                            id=1,
+                            version=version,
+                            action_count=action_count,
+                            current_node_id=current_node_id,
+                            meta=final_meta,
+                        )
                     )
-                )
-            session.merge(
-                WorldStateRow(
-                    id=1,
-                    version=version,
-                    action_count=action_count,
-                    current_node_id=current_node_id,
-                    meta=final_meta,
-                )
-            )
-            for ev_version, ev_type, ev_payload in events or []:
-                session.add(
-                    GameEventRow(
-                        version=ev_version,
-                        event_type=ev_type,
-                        payload=ev_payload,
+
+                for ent in entities or []:
+                    session.merge(
+                        EntityRow(
+                            entity_id=ent.entity_id,
+                            is_player=ent.is_player,
+                            data=ent.model_dump(mode="json"),
+                        )
                     )
-                )
-            session.commit()
+                for node in nodes or []:
+                    session.merge(
+                        MapNodeRow(
+                            node_id=node.node_id,
+                            data=node.model_dump(mode="json"),
+                        )
+                    )
+                for ev_version, ev_type, ev_payload in events or []:
+                    session.add(
+                        GameEventRow(
+                            version=ev_version,
+                            event_type=ev_type,
+                            payload=ev_payload,
+                        )
+                    )
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                raise ConcurrencyError("并发写入冲突，世界状态已变更，请重试") from exc
 
     # ---------- WorldState CRUD ----------
 
@@ -451,4 +509,60 @@ class GameStore:
             if row is not None:
                 session.delete(row)
                 session.commit()
+
+    # ---------- NarrativeLog CRUD ----------
+
+    def append_narrative_log(
+        self,
+        role: str,
+        text: str,
+        *,
+        rolls: list[dict[str, Any]] | None = None,
+        state_changes: list[dict[str, Any]] | None = None,
+        rule_error: str | None = None,
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        ts = timestamp or datetime.now().strftime("%H:%M:%S")
+        with Session(self.engine) as session:
+            row = NarrativeLogRow(
+                role=role,
+                text=text,
+                rolls=rolls or [],
+                state_changes=state_changes or [],
+                rule_error=rule_error,
+                timestamp=ts,
+            )
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return {
+                "id": f"log-{row.id}",
+                "role": row.role,
+                "text": row.text,
+                "rolls": row.rolls or [],
+                "stateChanges": row.state_changes or [],
+                "ruleError": row.rule_error,
+                "timestamp": row.timestamp,
+            }
+
+    def list_narrative_logs(self, limit: int = 100, recent_only: bool = False) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            if recent_only:
+                stmt = select(NarrativeLogRow).order_by(NarrativeLogRow.id.desc()).limit(limit)
+                rows = list(reversed(session.scalars(stmt).all()))
+            else:
+                stmt = select(NarrativeLogRow).order_by(NarrativeLogRow.id.asc()).limit(limit)
+                rows = session.scalars(stmt).all()
+            return [
+                {
+                    "id": f"log-{r.id}",
+                    "role": r.role,
+                    "text": r.text,
+                    "rolls": r.rolls or [],
+                    "stateChanges": r.state_changes or [],
+                    "ruleError": r.rule_error,
+                    "timestamp": r.timestamp,
+                }
+                for r in rows
+            ]
 
