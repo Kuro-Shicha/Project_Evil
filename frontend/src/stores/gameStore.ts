@@ -31,6 +31,7 @@ import type {
   GameSnapshot,
   Item,
   LLMConfigItem,
+  TurnResultPayload,
   WorldTemplateSummary,
 } from '../types/game'
 
@@ -57,6 +58,14 @@ export const useGameStore = defineStore('game', () => {
   const isLoading = ref(false)
   const connectionError = ref<string | null>(null)
   const inventoryError = ref<string | null>(null)
+
+  // 供 Phaser 3 游戏舞台监听的实时视觉特效信号
+  const lastTurnFx = ref<{
+    seq: number
+    rolls: TurnResultPayload['rolls']
+    stateChanges: TurnResultPayload['state_changes']
+    ruleError?: string
+  } | null>(null)
 
   // 共享拖拽状态：支持从战利品弹窗拖入背包格子 + 拖拽中按 R 键旋转
   const draggingItem = ref<{
@@ -85,10 +94,14 @@ export const useGameStore = defineStore('game', () => {
       llmConfigs.value = llmData.configs
 
       if (feed.value.length === 0 && snap.current_node) {
+        const evt = snap.current_node.active_event
+        const introText = evt
+          ? `${snap.current_node.description}\n\n【随机事件 · ${evt.title}】${evt.description}`
+          : snap.current_node.description
         feed.value.push({
           id: `init-${Date.now()}`,
           role: 'dm',
-          text: snap.current_node.description,
+          text: introText,
           timestamp: nowTime(),
         })
       }
@@ -296,10 +309,14 @@ export const useGameStore = defineStore('game', () => {
         },
       ]
       if (res.snapshot.current_node) {
+        const evt = res.snapshot.current_node.active_event
+        const introText = evt
+          ? `${res.snapshot.current_node.description}\n\n【随机事件 · ${evt.title}】${evt.description}`
+          : res.snapshot.current_node.description
         feed.value.push({
           id: `dm-start-${Date.now()}`,
           role: 'dm',
-          text: res.snapshot.current_node.description,
+          text: introText,
           timestamp: nowTime(),
         })
       }
@@ -339,10 +356,14 @@ export const useGameStore = defineStore('game', () => {
         },
       ]
       if (res.snapshot.current_node) {
+        const evt = res.snapshot.current_node.active_event
+        const introText = evt
+          ? `${res.snapshot.current_node.description}\n\n【随机事件 · ${evt.title}】${evt.description}`
+          : res.snapshot.current_node.description
         feed.value.push({
           id: `dm-reset-${Date.now()}`,
           role: 'dm',
-          text: res.snapshot.current_node.description,
+          text: introText,
           timestamp: nowTime(),
         })
       }
@@ -390,6 +411,15 @@ export const useGameStore = defineStore('game', () => {
           item.stateChanges = payload.state_changes ?? []
           if (payload.result && typeof payload.result.error === 'string') {
             item.ruleError = payload.result.error
+          }
+          lastTurnFx.value = {
+            seq: Date.now(),
+            rolls: payload.rolls ?? [],
+            stateChanges: payload.state_changes ?? [],
+            ruleError:
+              payload.result && typeof payload.result.error === 'string'
+                ? payload.result.error
+                : undefined,
           }
         },
         onNarrativeDelta(delta) {
@@ -446,6 +476,7 @@ export const useGameStore = defineStore('game', () => {
     isLoading,
     connectionError,
     inventoryError,
+    lastTurnFx,
     draggingItem,
     bootstrap,
     refreshSuggestions,
