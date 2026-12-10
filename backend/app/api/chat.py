@@ -5,7 +5,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from app.agent.simple_graph import generate_action_suggestions, graph, service
+from app.agent.simple_graph import generate_action_suggestions, graph, service, store
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -20,22 +20,32 @@ class SuggestionRequest(BaseModel):
 
 
 def _stream_turn(user_input: str) -> Iterator[dict[str, str]]:
-    """驱动 LangGraph 并通过 SSE 依次推送判定结果、属性变化、流式剧情、最新快照与动态行动灵感"""
+    """驱动 LangGraph 并通过 SSE 依次推送判定结果、属性变化、流式剧情与最新快照（持久化剧情记录，done 不阻塞于建议生成）"""
     narrative_parts: list[str] = []
+    turn_rolls: list[dict] = []
+    turn_changes: list[dict] = []
+    rule_error: str | None = None
+
     try:
+        store.append_narrative_log("player", user_input)
         for chunk in graph.stream({"user_input": user_input}, stream_mode="custom"):
             if not isinstance(chunk, dict):
                 continue
             msg_type = chunk.get("type")
             if msg_type == "turn_result":
+                turn_rolls = chunk.get("rolls", [])
+                turn_changes = chunk.get("state_changes", [])
+                raw_res = chunk.get("result")
+                if isinstance(raw_res, dict) and isinstance(raw_res.get("error"), str):
+                    rule_error = raw_res["error"]
                 yield {
                     "event": "turn_result",
                     "data": json.dumps(
                         {
                             "action": chunk.get("action"),
-                            "rolls": chunk.get("rolls", []),
-                            "state_changes": chunk.get("state_changes", []),
-                            "result": chunk.get("result"),
+                            "rolls": turn_rolls,
+                            "state_changes": turn_changes,
+                            "result": raw_res,
                         },
                         ensure_ascii=False,
                     ),
@@ -48,24 +58,23 @@ def _stream_turn(user_input: str) -> Iterator[dict[str, str]]:
                     "data": json.dumps({"delta": delta}, ensure_ascii=False),
                 }
 
+        full_narrative = "".join(narrative_parts).strip()
+        if full_narrative or turn_rolls or turn_changes or rule_error:
+            store.append_narrative_log(
+                "dm",
+                full_narrative,
+                rolls=turn_rolls,
+                state_changes=turn_changes,
+                rule_error=rule_error,
+            )
+
         snapshot = service.get_snapshot()
         yield {
             "event": "snapshot",
             "data": json.dumps(snapshot, ensure_ascii=False),
         }
 
-        # 根据最新上下文与刚刚生成的剧情，动态生成下一回合行动灵感
-        try:
-            suggestions = generate_action_suggestions(
-                snapshot, recent_narrative="".join(narrative_parts)
-            )
-            yield {
-                "event": "suggestions",
-                "data": json.dumps({"suggestions": suggestions}, ensure_ascii=False),
-            }
-        except Exception:
-            pass
-
+        # 立即推送 done 事件，避免阻塞等待额外的行动建议 LLM 调用（前端收到 done 后异步拉取建议）
         yield {
             "event": "done",
             "data": json.dumps(
