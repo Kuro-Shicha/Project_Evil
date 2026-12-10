@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { BookOpen, Loader2, RefreshCw, Send, Sparkles } from 'lucide-vue-next'
+import { BookOpen, Feather, Loader2, RefreshCw, Send } from 'lucide-vue-next'
 import { nextTick, ref, watch } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import RollAndDiffPanel from './RollAndDiffPanel.vue'
@@ -36,127 +36,153 @@ function useHint(hint: string) {
 </script>
 
 <template>
-  <section
-    class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-stone-800/90 bg-stone-950/80 backdrop-blur-md"
-  >
-    <!-- 顶部栏 -->
-    <div class="flex items-center justify-between border-b border-stone-800/80 px-4 py-2.5">
-      <div class="flex items-center gap-2 text-xs font-semibold tracking-wider text-stone-300">
-        <BookOpen class="h-4 w-4 text-amber-400" />
-        事件记录
+  <section class="crpg-scroll-surface flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <!-- 书卷天头眉栏 -->
+    <div
+      class="flex shrink-0 items-center justify-between border-b border-[#c59f60]/20 bg-[#12100d]/90 px-5 py-2.5"
+    >
+      <div class="flex items-center gap-2">
+        <BookOpen class="h-4 w-4 text-[#c59f60]" />
+        <span class="font-serif-rpg text-xs font-bold tracking-[0.14em] text-[#e8dcc6]">
+          事件记录
+        </span>
       </div>
-      <span v-if="store.isStreaming" class="flex items-center gap-1.5 text-xs text-amber-300">
-        <Loader2 class="h-3.5 w-3.5 animate-spin" />
-        处理中...
-      </span>
+
+      <div class="flex items-center gap-3">
+        <span
+          v-if="store.isStreaming"
+          class="inline-flex items-center gap-1.5 text-xs text-[#e5c78e]"
+        >
+          <Loader2 class="h-3.5 w-3.5 animate-spin text-[#c59f60]" />
+          处理中...
+        </span>
+        <span v-else class="font-mono-rpg text-[11px] text-[#7c7265]">
+          {{ store.feed.length }} 条记录
+        </span>
+      </div>
     </div>
 
-    <!-- 叙事流 -->
-    <div ref="scrollRef" class="flex-1 space-y-4 overflow-y-auto p-4">
-      <div v-for="item in store.feed" :key="item.id">
-        <!-- 系统消息 -->
-        <div
-          v-if="item.role === 'system'"
-          class="my-2 flex items-center justify-center text-xs text-stone-500"
-        >
-          <span class="rounded-full border border-stone-800 bg-stone-900/70 px-3 py-1">
-            {{ item.text }}
-          </span>
-        </div>
-
-        <!-- 玩家行动 -->
-        <div v-else-if="item.role === 'player'" class="flex justify-end">
+    <!-- 极乐迪斯科风纵向宽边距阅读流 -->
+    <div ref="scrollRef" class="min-h-0 flex-1 overflow-y-auto px-5 py-6 md:px-9 lg:px-11">
+      <div class="mx-auto max-w-[68ch] space-y-6">
+        <article v-for="item in store.feed" :key="item.id">
+          <!-- 系统章节分隔线 -->
           <div
-            class="max-w-[82%] rounded-2xl rounded-tr-sm border border-amber-500/35 bg-amber-500/15 px-4 py-2.5 text-sm text-amber-100"
+            v-if="item.role === 'system'"
+            class="my-2 flex items-center gap-3 py-1.5 text-center text-[11.5px] tracking-wider text-[#8d8273]"
           >
-            <div class="mb-0.5 text-[10px] text-amber-300/70">你 · {{ item.timestamp }}</div>
-            <p class="leading-relaxed">{{ item.text }}</p>
+            <span class="h-px flex-1 bg-gradient-to-r from-transparent to-[#c59f60]/30" />
+            <span class="font-serif-rpg shrink-0 px-1 text-[#b8aa95]">◆ {{ item.text }} ◆</span>
+            <span class="h-px flex-1 bg-gradient-to-l from-transparent to-[#c59f60]/30" />
           </div>
-        </div>
 
-        <!-- DM 叙事 + 🎲 判定卡片 + 📊 属性变化 -->
-        <div v-else class="flex justify-start">
+          <!-- 玩家抉择引言（古典左竖铜线引文块） -->
           <div
-            class="w-full max-w-[94%] rounded-2xl rounded-tl-sm border border-stone-800 bg-stone-900/65 px-4 py-3.5"
+            v-else-if="item.role === 'player'"
+            class="border-l-2 border-[#c59f60] bg-[#1c1813]/80 px-4 py-2.5"
           >
-            <div class="mb-2 flex items-center gap-1.5 text-[11px] text-stone-400">
-              <Sparkles class="h-3.5 w-3.5 text-amber-400" />
-              <span class="font-semibold text-amber-200/90">DM</span>
-              <span>· {{ item.timestamp }}</span>
+            <div class="flex items-center justify-between text-[11px]">
+              <span class="font-semibold text-[#c59f60]">你</span>
+              <span class="font-mono-rpg text-[10.5px] text-[#73695d]">{{ item.timestamp }}</span>
             </div>
+            <p class="font-serif-rpg mt-1 text-[15px] font-semibold tracking-wide text-[#f3e6cc]">
+              {{ item.text }}
+            </p>
+          </div>
 
+          <!-- DM 叙事正文 + 检定铭牌 + 状态结算 -->
+          <div v-else class="space-y-2 pb-1">
             <RollAndDiffPanel
               :rolls="item.rolls"
               :state-changes="item.stateChanges"
               :rule-error="item.ruleError"
             />
 
-            <p class="font-serif-rpg whitespace-pre-wrap text-[15px] leading-7 text-stone-200">
+            <p
+              class="font-serif-rpg whitespace-pre-wrap text-[16px] leading-[1.95] tracking-[0.025em] text-[#e6dfd1]"
+            >
               {{ item.text }}
               <span
                 v-if="item.streaming"
-                class="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-amber-400 align-middle"
+                class="ml-1 inline-block h-4 w-1.5 animate-pulse bg-[#c59f60] align-middle"
               />
             </p>
           </div>
-        </div>
+        </article>
       </div>
     </div>
 
-    <!-- 底部自由输入区 -->
-    <div class="border-t border-stone-800/90 bg-stone-950/90 p-3.5">
-      <!-- 动态生成的上下文行动灵感（点击即发，也可完全自由输入） -->
-      <div class="mb-2.5 flex flex-wrap items-center gap-1.5">
-        <span class="flex items-center gap-1 text-[11px] text-stone-500">
-          参考行动：
-          <button
-            type="button"
-            title="换一批"
-            :disabled="store.isStreaming || store.isLoadingSuggestions"
-            class="rounded p-0.5 text-stone-500 hover:text-amber-300 disabled:opacity-40"
-            @click="store.refreshSuggestions()"
-          >
-            <RefreshCw
-              class="h-3 w-3"
-              :class="store.isLoadingSuggestions ? 'animate-spin text-amber-400' : ''"
-            />
-          </button>
-        </span>
-        <span
-          v-if="store.isLoadingSuggestions && store.suggestions.length === 0"
-          class="text-[11px] text-stone-500"
-        >
-          生成中...
-        </span>
-        <button
-          v-for="hint in store.suggestions"
-          :key="hint"
-          type="button"
-          :disabled="store.isStreaming"
-          class="rounded-full border border-stone-800 bg-stone-900/90 px-2.5 py-1 text-[11px] text-stone-300 transition hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-40"
-          @click="useHint(hint)"
-        >
-          {{ hint }}
-        </button>
-      </div>
+    <!-- 底部极乐迪斯科式编号行动选项 & 自由指令台 -->
+    <div class="shrink-0 border-t border-[#c59f60]/22 bg-[#0f0e0b] px-5 py-3.5 md:px-8">
+      <div class="mx-auto max-w-[68ch] space-y-3">
+        <!-- 编号式对话/行动构想列表 -->
+        <div>
+          <div class="mb-1.5 flex items-center justify-between">
+            <span class="crpg-kicker flex items-center gap-1.5">
+              <Feather class="h-3 w-3 text-[#c59f60]" />
+              参考行动
+            </span>
+            <button
+              type="button"
+              title="换一批"
+              :disabled="store.isStreaming || store.isLoadingSuggestions"
+              class="inline-flex items-center gap-1 text-[11px] text-[#8d8273] transition hover:text-[#e5c78e] disabled:opacity-40"
+              @click="store.refreshSuggestions()"
+            >
+              <RefreshCw
+                class="h-3 w-3"
+                :class="store.isLoadingSuggestions ? 'animate-spin text-[#c59f60]' : ''"
+              />
+              换一批
+            </button>
+          </div>
 
-      <form class="flex gap-2" @submit.prevent="handleSubmit">
-        <input
-          v-model="inputText"
-          type="text"
-          :disabled="store.isStreaming"
-          placeholder="输入你的行动..."
-          class="flex-1 rounded-xl border border-stone-700/90 bg-stone-900 px-4 py-2.5 text-sm text-stone-100 placeholder-stone-500 outline-none transition focus:border-amber-500/70 focus:ring-2 focus:ring-amber-500/20 disabled:opacity-50"
-        />
-        <button
-          type="submit"
-          :disabled="store.isStreaming || !inputText.trim()"
-          class="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-amber-500 px-5 py-2.5 text-sm font-semibold text-stone-950 transition hover:from-amber-500 hover:to-amber-400 disabled:opacity-40"
-        >
-          <Send class="h-4 w-4" />
-          行动
-        </button>
-      </form>
+          <div
+            v-if="store.isLoadingSuggestions && store.suggestions.length === 0"
+            class="py-1 text-xs text-[#73695d]"
+          >
+            生成中...
+          </div>
+
+          <div
+            v-else-if="store.suggestions.length > 0"
+            class="grid grid-cols-1 gap-1 sm:grid-cols-2"
+          >
+            <button
+              v-for="(hint, idx) in store.suggestions"
+              :key="hint"
+              type="button"
+              :disabled="store.isStreaming"
+              class="group flex items-baseline gap-2 border border-transparent bg-[#161411]/80 px-2.5 py-1.5 text-left text-xs text-[#cfc5b4] transition hover:border-[#c59f60]/40 hover:bg-[#211c15] hover:text-[#f5e7ca] disabled:opacity-40"
+              @click="useHint(hint)"
+            >
+              <span class="font-mono-rpg font-bold text-[#c59f60] group-hover:text-[#e5c78e]">
+                {{ idx + 1 }}.
+              </span>
+              <span class="leading-snug">{{ hint }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 自由行动输入框 -->
+        <form class="flex gap-2" @submit.prevent="handleSubmit">
+          <input
+            v-model="inputText"
+            type="text"
+            :disabled="store.isStreaming"
+            placeholder="输入你的行动..."
+            class="crpg-input flex-1 px-3.5 py-2.5 text-sm disabled:opacity-50"
+          />
+          <button
+            type="submit"
+            :disabled="store.isStreaming || !inputText.trim()"
+            class="crpg-btn-brass inline-flex shrink-0 items-center gap-1.5 px-5 py-2.5 text-sm disabled:opacity-40"
+          >
+            <Send class="h-3.5 w-3.5" />
+            行动
+          </button>
+        </form>
+      </div>
     </div>
   </section>
 </template>

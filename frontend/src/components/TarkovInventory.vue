@@ -1,3 +1,9 @@
+<script lang="ts">
+// 模块级单例按键守卫，避免主面板与战利品弹窗同时挂载时按 R 触发两次翻转
+let keyListenerCount = 0
+let keyHandler: ((e: KeyboardEvent) => void) | null = null
+</script>
+
 <script setup lang="ts">
 import { Backpack, RotateCw, Trash2 } from 'lucide-vue-next'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
@@ -8,20 +14,28 @@ const props = withDefaults(
   defineProps<{
     cellSize?: number
     compact?: boolean
+    showInspector?: boolean
   }>(),
   {
-    cellSize: 42,
+    cellSize: 44,
     compact: false,
+    showInspector: true,
   },
 )
 
 const store = useGameStore()
 const hoverCell = ref<{ x: number; y: number } | null>(null)
+const inspectedItem = ref<PlacedItem | null>(null)
 
 const inv = computed(() => store.snapshot?.player?.inventory ?? null)
 const cols = computed(() => inv.value?.cols ?? 6)
 const rows = computed(() => inv.value?.rows ?? 5)
 const placedItems = computed(() => inv.value?.items ?? [])
+
+const usedCells = computed(() =>
+  placedItems.value.reduce((acc, p) => acc + effW(p) * effH(p), 0),
+)
+const totalCells = computed(() => cols.value * rows.value)
 
 function effW(p: PlacedItem): number {
   return p.rotated ? p.item.height : p.item.width
@@ -70,6 +84,7 @@ function isPreviewCell(cx: number, cy: number): 'valid' | 'invalid' | null {
 }
 
 function handleDragStart(e: DragEvent, placed: PlacedItem) {
+  inspectedItem.value = placed
   store.setDragging({
     source: 'inventory',
     item: placed.item,
@@ -97,138 +112,217 @@ async function handleCellDrop(e: DragEvent, cx: number, cy: number) {
   await store.dropItemToGrid(cx, cy)
 }
 
-function onKeyDown(e: KeyboardEvent) {
-  if ((e.key === 'r' || e.key === 'R') && store.draggingItem) {
-    e.preventDefault()
-    store.toggleDraggingRotate()
+onMounted(() => {
+  if (keyListenerCount === 0) {
+    keyHandler = (e: KeyboardEvent) => {
+      if ((e.key === 'r' || e.key === 'R') && store.draggingItem) {
+        e.preventDefault()
+        store.toggleDraggingRotate()
+      }
+    }
+    window.addEventListener('keydown', keyHandler)
   }
-}
+  keyListenerCount += 1
+})
 
-onMounted(() => window.addEventListener('keydown', onKeyDown))
-onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
+onUnmounted(() => {
+  keyListenerCount = Math.max(0, keyListenerCount - 1)
+  if (keyListenerCount === 0 && keyHandler) {
+    window.removeEventListener('keydown', keyHandler)
+    keyHandler = null
+  }
+})
 
 function formatMods(mods: Record<string, number>): string {
   return Object.entries(mods)
     .map(([k, v]) => `${ATTR_LABELS[k] ?? k}${v > 0 ? `+${v}` : v}`)
-    .join(' ')
+    .join(' · ')
 }
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-2.5">
+    <!-- 格位容量抬头 -->
     <div class="flex items-center justify-between">
-      <span class="flex items-center gap-1.5 text-xs font-semibold text-stone-300">
-        <Backpack class="h-3.5 w-3.5 text-amber-400" />
+      <span class="flex items-center gap-1.5 text-xs font-semibold text-[#dfd6c7]">
+        <Backpack class="h-3.5 w-3.5 text-[#c59f60]" />
         物品栏 ({{ cols }}×{{ rows }})
+        <span class="font-mono-rpg text-[11px] font-normal text-[#9a8f80]">
+          [已占 {{ usedCells }}/{{ totalCells }}]
+        </span>
       </span>
-      <span class="text-[10px] text-stone-500">拖拽移动 · 按 R 旋转</span>
+      <span class="text-[10.5px] text-[#857b6e]">拖拽移动 · 按 R 旋转</span>
     </div>
 
     <div
       v-if="store.inventoryError"
-      class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] text-rose-200"
+      class="border border-[#c2414b]/50 bg-[#261215] px-2.5 py-1.5 text-[11px] text-[#f3b6bc]"
     >
       {{ store.inventoryError }}
     </div>
 
-    <!-- 塔科夫二维格子容器 -->
     <div
-      class="relative mx-auto select-none overflow-hidden rounded-xl border border-stone-700/90 bg-[#0b0a0d] shadow-inner"
-      :style="{
-        width: `${cols * props.cellSize}px`,
-        height: `${rows * props.cellSize}px`,
-      }"
-      @dragleave.self="hoverCell = null"
+      class="flex flex-col items-center gap-3"
+      :class="props.showInspector ? 'xl:flex-row xl:items-start' : ''"
     >
-      <!-- 底层背景格子 -->
+      <!-- 塔科夫二维格子容器 -->
       <div
-        class="grid"
+        class="relative shrink-0 select-none overflow-hidden border border-[#c59f60]/30 bg-[#0a0907] shadow-[inset_0_2px_10px_rgba(0,0,0,0.85)]"
         :style="{
-          gridTemplateColumns: `repeat(${cols}, ${props.cellSize}px)`,
-          gridTemplateRows: `repeat(${rows}, ${props.cellSize}px)`,
+          width: `${cols * props.cellSize}px`,
+          height: `${rows * props.cellSize}px`,
         }"
+        @dragleave.self="hoverCell = null"
       >
-        <template v-for="y in rows" :key="y">
+        <!-- 底层经纬网格 -->
+        <div
+          class="grid"
+          :style="{
+            gridTemplateColumns: `repeat(${cols}, ${props.cellSize}px)`,
+            gridTemplateRows: `repeat(${rows}, ${props.cellSize}px)`,
+          }"
+        >
+          <template v-for="y in rows" :key="y">
+            <div
+              v-for="x in cols"
+              :key="`${x}-${y}`"
+              class="border border-[#e0ceb1]/[0.07] transition-colors"
+              :class="{
+                'bg-[#45936c]/30 border-[#67b88f]/75': isPreviewCell(x - 1, y - 1) === 'valid',
+                'bg-[#c2414b]/35 border-[#e06c75]/75': isPreviewCell(x - 1, y - 1) === 'invalid',
+              }"
+              @dragover="handleCellDragOver($event, x - 1, y - 1)"
+              @drop="handleCellDrop($event, x - 1, y - 1)"
+            />
+          </template>
+        </div>
+
+        <!-- 已放置器物卡片 -->
+        <div
+          v-for="placed in placedItems"
+          :key="placed.item.item_id"
+          draggable="true"
+          class="group absolute z-10 flex cursor-grab flex-col justify-between overflow-hidden border p-1.5 shadow-md transition hover:brightness-110 active:cursor-grabbing"
+          :class="[
+            RARITY_META[placed.item.rarity].cardClass,
+            store.draggingItem?.item.item_id === placed.item.item_id
+              ? 'opacity-35 pointer-events-none'
+              : '',
+            inspectedItem?.item.item_id === placed.item.item_id
+              ? 'ring-1 ring-[#e5c78e]/70'
+              : '',
+          ]"
+          :style="{
+            left: `${placed.x * props.cellSize + 2}px`,
+            top: `${placed.y * props.cellSize + 2}px`,
+            width: `${effW(placed) * props.cellSize - 4}px`,
+            height: `${effH(placed) * props.cellSize - 4}px`,
+          }"
+          @mouseenter="inspectedItem = placed"
+          @click="inspectedItem = placed"
+          @dragstart="handleDragStart($event, placed)"
+          @dragend="handleDragEnd"
+          @dragover="handleCellDragOver($event, placed.x, placed.y)"
+          @drop="handleCellDrop($event, placed.x, placed.y)"
+        >
+          <div class="flex items-start justify-between gap-0.5">
+            <span
+              class="font-serif-rpg truncate font-bold leading-tight"
+              :class="props.compact ? 'text-[10.5px]' : 'text-[11.5px]'"
+            >
+              {{ placed.item.name }}
+            </span>
+          </div>
+
+          <div class="flex items-end justify-between gap-0.5">
+            <span
+              v-if="
+                Object.keys(placed.item.modifiers).length > 0 && effW(placed) * effH(placed) >= 2
+              "
+              class="font-mono-rpg truncate text-[9px] text-[#98d8b7]"
+            >
+              {{ formatMods(placed.item.modifiers) }}
+            </span>
+            <span class="font-mono-rpg ml-auto text-[9px] opacity-65">
+              {{ effW(placed) }}×{{ effH(placed) }}
+            </span>
+          </div>
+
+          <!-- 悬停操作：转向 + 弃置 -->
           <div
-            v-for="x in cols"
-            :key="`${x}-${y}`"
-            class="border border-stone-800/70 transition-colors"
-            :class="{
-              'bg-emerald-500/30 border-emerald-400/70': isPreviewCell(x - 1, y - 1) === 'valid',
-              'bg-rose-500/35 border-rose-400/70': isPreviewCell(x - 1, y - 1) === 'invalid',
-            }"
-            @dragover="handleCellDragOver($event, x - 1, y - 1)"
-            @drop="handleCellDrop($event, x - 1, y - 1)"
-          />
-        </template>
+            class="absolute right-0.5 top-0.5 hidden items-center gap-0.5 border border-[#e0ceb1]/15 bg-[#0c0b09]/90 p-0.5 group-hover:flex"
+          >
+            <button
+              v-if="placed.item.width !== placed.item.height"
+              type="button"
+              title="旋转 90°"
+              class="p-0.5 text-[#cfc5b4] hover:bg-[#c59f60]/25 hover:text-[#f3e5c8]"
+              @click.stop="
+                store.rotatePlacedItem(placed.item.item_id, placed.x, placed.y, placed.rotated)
+              "
+            >
+              <RotateCw class="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              title="删除物品"
+              class="p-0.5 text-[#cfc5b4] hover:bg-[#c2414b]/30 hover:text-[#f4b6bc]"
+              @click.stop="
+                () => {
+                  if (inspectedItem?.item.item_id === placed.item.item_id) inspectedItem = null
+                  store.deleteItem(placed.item.item_id)
+                }
+              "
+            >
+              <Trash2 class="h-3 w-3" />
+            </button>
+          </div>
+        </div>
       </div>
 
-      <!-- 已放置的物品层 -->
+      <!-- 器物详单铭牌（悬停或点选物品时即时呈现，告别原生 title 盲看） -->
       <div
-        v-for="placed in placedItems"
-        :key="placed.item.item_id"
-        draggable="true"
-        :title="`${placed.item.name} (${effW(placed)}×${effH(placed)})\n${placed.item.description}\n${formatMods(placed.item.modifiers)}`"
-        class="group absolute z-10 flex cursor-grab flex-col justify-between overflow-hidden rounded-lg border p-1.5 shadow-md transition active:cursor-grabbing"
-        :class="[
-          RARITY_META[placed.item.rarity].cardClass,
-          store.draggingItem?.item.item_id === placed.item.item_id ? 'opacity-35 pointer-events-none' : '',
-        ]"
-        :style="{
-          left: `${placed.x * props.cellSize + 2}px`,
-          top: `${placed.y * props.cellSize + 2}px`,
-          width: `${effW(placed) * props.cellSize - 4}px`,
-          height: `${effH(placed) * props.cellSize - 4}px`,
-        }"
-        @dragstart="handleDragStart($event, placed)"
-        @dragend="handleDragEnd"
-        @dragover="handleCellDragOver($event, placed.x, placed.y)"
-        @drop="handleCellDrop($event, placed.x, placed.y)"
+        v-if="props.showInspector"
+        class="crpg-inset flex min-h-[120px] w-full flex-1 flex-col justify-between p-3"
       >
-        <div class="flex items-start justify-between gap-0.5">
-          <span
-            class="truncate font-semibold leading-tight"
-            :class="props.compact ? 'text-[10px]' : 'text-[11px]'"
-          >
-            {{ placed.item.name }}
-          </span>
-        </div>
+        <template v-if="inspectedItem">
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="font-serif-rpg text-sm font-bold text-[#f0e5d1]">
+                {{ inspectedItem.item.name }}
+              </span>
+              <span
+                class="px-1.5 py-0.5 text-[10px] font-medium"
+                :class="RARITY_META[inspectedItem.item.rarity].badgeClass"
+              >
+                {{ RARITY_META[inspectedItem.item.rarity].label }}
+              </span>
+            </div>
+            <p class="text-xs leading-relaxed text-[#a89d8e]">
+              {{ inspectedItem.item.description || '暂无描述。' }}
+            </p>
+          </div>
 
-        <div class="flex items-end justify-between gap-0.5">
-          <span
-            v-if="Object.keys(placed.item.modifiers).length > 0 && effW(placed) * effH(placed) >= 2"
-            class="truncate font-mono text-[9px] text-emerald-300"
-          >
-            {{ formatMods(placed.item.modifiers) }}
-          </span>
-          <span class="font-mono text-[9px] opacity-60">
-            {{ effW(placed) }}×{{ effH(placed) }}
-          </span>
-        </div>
+          <div class="mt-3 space-y-1.5 border-t border-[#e0ceb1]/10 pt-2">
+            <div
+              v-if="Object.keys(inspectedItem.item.modifiers).length > 0"
+              class="font-mono-rpg text-[11px] text-[#98d8b7]"
+            >
+              效果：{{ formatMods(inspectedItem.item.modifiers) }}
+            </div>
+            <div class="font-mono-rpg flex items-center justify-between text-[10.5px] text-[#7c7265]">
+              <span>尺寸 {{ effW(inspectedItem) }}×{{ effH(inspectedItem) }} 格</span>
+              <span>位置 ({{ inspectedItem.x + 1 }}, {{ inspectedItem.y + 1 }})</span>
+            </div>
+          </div>
+        </template>
 
-        <!-- 悬停操作按钮：旋转 + 删除 -->
         <div
-          class="absolute right-0.5 top-0.5 hidden items-center gap-0.5 rounded bg-black/75 p-0.5 group-hover:flex"
+          v-else
+          class="flex h-full flex-col items-center justify-center py-6 text-center text-xs text-[#6e6559]"
         >
-          <button
-            v-if="placed.item.width !== placed.item.height"
-            type="button"
-            title="旋转 90°"
-            class="rounded p-0.5 text-stone-300 hover:bg-amber-500/30 hover:text-amber-200"
-            @click.stop="
-              store.rotatePlacedItem(placed.item.item_id, placed.x, placed.y, placed.rotated)
-            "
-          >
-            <RotateCw class="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            title="删除物品"
-            class="rounded p-0.5 text-stone-300 hover:bg-rose-500/30 hover:text-rose-200"
-            @click.stop="store.deleteItem(placed.item.item_id)"
-          >
-            <Trash2 class="h-3 w-3" />
-          </button>
+          <span>悬停或点击物品</span>
+          <span class="mt-0.5 text-[11px] text-[#574f45]">查看详情与属性加成</span>
         </div>
       </div>
     </div>

@@ -10,7 +10,6 @@ const store = useGameStore()
 const pendingLoot = computed(() => store.snapshot?.player?.inventory?.pending_loot ?? [])
 const isOpen = computed(() => store.activeView === 'play' && pendingLoot.value.length > 0)
 
-// 记录每件待拾取道具在弹窗里的预览旋转方向
 const lootRotatedMap = reactive<Record<string, boolean>>({})
 
 function getDims(item: Item) {
@@ -54,85 +53,81 @@ function formatMods(mods: Record<string, number>): string {
   <Teleport to="body">
     <div
       v-if="isOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-[2px]"
     >
-      <div
-        class="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-amber-500/40 bg-[#121116] p-5 shadow-2xl"
-      >
-        <!-- 标题 -->
-        <div class="flex items-center justify-between border-b border-stone-800 pb-3">
-          <div class="flex items-center gap-2.5">
+      <div class="crpg-panel-ornate max-h-[92vh] w-full max-w-4xl overflow-y-auto p-5 md:p-6">
+        <!-- 弹窗抬头 -->
+        <div class="flex items-center justify-between border-b border-[#e0ceb1]/14 pb-3.5">
+          <div class="flex items-center gap-3">
             <div
-              class="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 text-amber-300"
+              class="flex h-10 w-10 items-center justify-center border border-[#c59f60]/55 bg-[#221b11] text-[#e5c78e]"
             >
               <PackageOpen class="h-5 w-5" />
             </div>
             <div>
-              <h2 class="font-serif-rpg text-lg font-bold text-amber-100">
+              <h2 class="font-serif-rpg text-lg font-bold text-[#f3e6cc]">
                 获得物品（{{ pendingLoot.length }} 件）
               </h2>
-              <p class="text-xs text-stone-400">
-                拖动左侧物品放入右侧格子，按
-                <kbd class="rounded border border-stone-700 bg-stone-900 px-1 font-mono text-[10px]">R</kbd>
-                旋转方向。
-              </p>
             </div>
           </div>
 
           <button
             type="button"
             title="放弃剩余战利品并关闭"
-            class="rounded-lg p-1.5 text-stone-400 hover:bg-stone-800 hover:text-stone-100"
+            class="crpg-btn-ghost p-1.5 text-[#9a8f80]"
             @click="store.clearLoot()"
           >
             <X class="h-5 w-5" />
           </button>
         </div>
 
-        <!-- 双栏：左侧战利品区 -> 右侧塔科夫物品栏 -->
+        <p class="mt-3 text-xs text-[#9a8f80]">
+          拖动左侧物品放入右侧格子，按
+          <kbd class="font-mono-rpg border border-[#e0ceb1]/20 bg-[#0b0a08] px-1.5 py-0.5 text-[10.5px] text-[#e5c78e]">R</kbd>
+          键旋转方向。
+        </p>
+
+        <!-- 双栏：左侧待拾取清单 -> 右侧行囊格位 -->
         <div class="mt-4 grid gap-5 md:grid-cols-[1fr_auto]">
-          <!-- 左栏：新获得的道具 -->
           <div class="space-y-2.5">
-            <div class="text-xs font-semibold text-stone-300">
-              待拾取道具（按住卡片拖入右侧格子）
-            </div>
+            <div class="crpg-kicker">待拾取道具</div>
 
             <div
               v-for="item in pendingLoot"
               :key="item.item_id"
               draggable="true"
-              class="cursor-grab rounded-xl border p-3 transition hover:brightness-110 active:cursor-grabbing"
+              class="cursor-grab border p-3.5 transition hover:brightness-110 active:cursor-grabbing"
               :class="RARITY_META[item.rarity].cardClass"
               @dragstart="handleLootDragStart($event, item)"
               @dragend="handleLootDragEnd"
             >
-              <div class="flex items-start justify-between gap-2">
-                <div>
-                  <div class="flex items-center gap-2">
-                    <span class="text-sm font-bold">{{ item.name }}</span>
+              <div class="flex items-start justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-serif-rpg text-sm font-bold">{{ item.name }}</span>
                     <span
-                      class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                      class="px-1.5 py-0.5 text-[10px] font-medium"
                       :class="RARITY_META[item.rarity].badgeClass"
                     >
                       {{ RARITY_META[item.rarity].label }}
                     </span>
-                    <span class="font-mono text-[11px] opacity-80">
+                    <span class="font-mono-rpg text-[11px] opacity-80">
                       {{ getDims(item).w }}×{{ getDims(item).h }} 格
                     </span>
                   </div>
-                  <p class="mt-1 text-xs opacity-80">{{ item.description }}</p>
+                  <p class="text-xs leading-relaxed opacity-85">{{ item.description }}</p>
                   <div
                     v-if="Object.keys(item.modifiers).length > 0"
-                    class="mt-1.5 font-mono text-xs text-emerald-300"
+                    class="font-mono-rpg pt-1 text-xs text-[#98d8b7]"
                   >
                     携带效果：{{ formatMods(item.modifiers) }}
                   </div>
                 </div>
 
-                <!-- 占地形状微缩预览 + 旋转/放弃 -->
-                <div class="flex flex-col items-end gap-2">
+                <!-- 占地微缩图与快捷操作 -->
+                <div class="flex shrink-0 flex-col items-end gap-2">
                   <div
-                    class="grid gap-0.5 rounded bg-black/40 p-1"
+                    class="grid gap-0.5 border border-[#e0ceb1]/15 bg-[#0a0907] p-1"
                     :style="{
                       gridTemplateColumns: `repeat(${getDims(item).w}, 10px)`,
                     }"
@@ -140,15 +135,14 @@ function formatMods(mods: Record<string, number>): string {
                     <div
                       v-for="n in getDims(item).w * getDims(item).h"
                       :key="n"
-                      class="h-2.5 w-2.5 rounded-[2px] bg-amber-400/80"
+                      class="h-2.5 w-2.5 bg-[#c59f60]/85"
                     />
                   </div>
                   <div class="flex items-center gap-1">
                     <button
                       v-if="item.width !== item.height"
                       type="button"
-                      title="旋转方向"
-                      class="inline-flex items-center gap-1 rounded-md border border-stone-600/80 bg-black/40 px-2 py-0.5 text-[11px] hover:border-amber-400"
+                      class="crpg-btn-ghost inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
                       @click.stop="toggleLootRotate(item.item_id)"
                     >
                       <RotateCw class="h-3 w-3" />
@@ -156,8 +150,7 @@ function formatMods(mods: Record<string, number>): string {
                     </button>
                     <button
                       type="button"
-                      title="放弃此道具"
-                      class="inline-flex items-center gap-1 rounded-md border border-stone-600/80 bg-black/40 px-2 py-0.5 text-[11px] text-rose-300 hover:border-rose-400"
+                      class="inline-flex items-center gap-1 border border-[#c2414b]/45 bg-[#241114] px-2 py-0.5 text-[11px] text-[#f3b6bc] hover:border-[#e06c75]"
                       @click.stop="store.discardLoot(item.item_id)"
                     >
                       <Trash2 class="h-3 w-3" />
@@ -170,19 +163,19 @@ function formatMods(mods: Record<string, number>): string {
           </div>
 
           <!-- 右栏：塔科夫 6×5 物品栏 -->
-          <div class="rounded-xl border border-stone-800 bg-stone-950/90 p-3.5">
-            <TarkovInventory :cell-size="52" />
+          <div class="crpg-inset p-3.5">
+            <TarkovInventory :cell-size="48" :show-inspector="false" />
           </div>
         </div>
 
-        <!-- 底部按钮 -->
-        <div class="mt-5 flex items-center justify-between border-t border-stone-800 pt-3">
-          <span class="text-xs text-stone-500">
+        <!-- 底部收尾栏 -->
+        <div class="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[#e0ceb1]/12 pt-3.5">
+          <span class="text-xs text-[#7c7265]">
             放入物品栏后即时生效，可随时在左侧面板移动或删除。
           </span>
           <button
             type="button"
-            class="rounded-xl border border-stone-700 bg-stone-900 px-4 py-2 text-xs text-stone-300 hover:border-rose-500/50 hover:text-rose-200"
+            class="crpg-btn-ghost px-4 py-2 text-xs hover:border-[#c2414b]/60 hover:text-[#f3b6bc]"
             @click="store.clearLoot()"
           >
             放弃剩余并关闭
