@@ -1,0 +1,122 @@
+{
+  "world_id": "cyber_ruins",
+  "title": "霓虹废土与失控义体",
+  "genre": "赛博朋克",
+  "background_prompt": "2099 年酸雨不停的下城区。全息广告在锈蚀铁皮上闪烁，黑市义体医生与失控的军用安保机械在巷道中博弈。你的叙事应充满赛博黑话、电流滋滋声、霓虹雨夜的冷硬质感。",
+  "goal": "潜入废弃的荒坂数据塔核心层，击毁失控的守卫机甲，提取加密芯片。",
+  "start_node_id": "cyber_1",
+  "nodes": [
+    {
+      "node_id": "cyber_1",
+      "node_name": "地下义体诊所",
+      "node_type": "town",
+      "description": "霓虹灯管嗡嗡作响，老义体医生正在调试神经接口。这里有干净的医疗舱可供休整维护。",
+      "difficulty": 0,
+      "neighbor_nodes": ["cyber_2", "cyber_4"],
+      "enemy_ids": [],
+      "visited": true,
+      "npcs": [
+        {
+          "npc_id": "npc_ripperdoc",
+          "name": "老陈（黑市义体医生）",
+          "role": "义体医生",
+          "description": "戴着多目镜片的老技师，对荒坂数据塔的安防弱点一清二楚。",
+          "dialogue_hint": "提醒骇客安保哨站有改造猎犬巡逻，走黑市数据巷与废弃中继站可先整备再冲击核心数据塔顶层。",
+          "is_alive": true
+        }
+      ]
+    },
+    {
+      "node_id": "cyber_2",
+      "node_name": "高压配电走廊",
+      "node_type": "event",
+      "description": "酸雨顺着破损顶棚滴落，裸露的高压电缆在积水上方迸出蓝色电弧，一扇需要黑客破解或暴力破拆的安防闸门挡在前方。",
+      "difficulty": 8,
+      "neighbor_nodes": ["cyber_1", "cyber_3", "cyber_5"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "cyber_3",
+      "node_name": "安保哨站",
+      "node_type": "combat",
+      "description": "红色扫描激光瞬间锁定了你，一台失控的改造警用猎犬发出刺耳警报，亮出高频震荡刃扑了过来！",
+      "difficulty": 10,
+      "neighbor_nodes": ["cyber_2", "cyber_6"],
+      "enemy_ids": ["enemy_hound"],
+      "visited": false
+    },
+    {
+      "node_id": "cyber_4",
+      "node_name": "黑市数据巷",
+      "node_type": "event",
+      "description": "一名戴着故障护目镜的情报贩子靠在墙角，他手里晃动着一张可能通往核心层的旧密钥卡，但眼神充满算计。",
+      "difficulty": 6,
+      "neighbor_nodes": ["cyber_1", "cyber_5"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "cyber_5",
+      "node_name": "废弃中继站",
+      "node_type": "town",
+      "description": "一间被电磁屏蔽网包裹的旧机房，暂时不会被追踪系统扫到，可以喘口气修复装备。",
+      "difficulty": 0,
+      "neighbor_nodes": ["cyber_2", "cyber_4", "cyber_6"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "cyber_6",
+      "node_name": "核心数据塔顶层",
+      "node_type": "combat",
+      "description": "全息数据流如瀑布般倾泻，重装安保机甲「黑曜石-09」缓缓抬起脉冲炮口，目标芯片就在它身后的主控台！",
+      "difficulty": 15,
+      "neighbor_nodes": ["cyber_3", "cyber_5"],
+      "enemy_ids": ["enemy_mech"],
+      "visited": false
+    }
+  ],
+  "enemies": [
+    {
+      "entity_id": "enemy_hound",
+      "name": "失控警用猎犬 K-9",
+      "is_player": false,
+      "attributes": {
+        "strength": 48,
+        "dexterity": 55,
+        "intelligence": 30,
+        "fortune": 30,
+        "will": 40,
+        "tolerance": 38
+      },
+      "hp": 60,
+      "max_hp": 60,
+      "mp": 20,
+      "max_mp": 20,
+      "is_alive": true,
+      "extra_dice": [4, 6],
+      "status_effects": []
+    },
+    {
+      "entity_id": "enemy_mech",
+      "name": "重装机甲「黑曜石-09」",
+      "is_player": false,
+      "attributes": {
+        "strength": 65,
+        "dexterity": 42,
+        "intelligence": 50,
+        "fortune": 35,
+        "will": 60,
+        "tolerance": 65
+      },
+      "hp": 130,
+      "max_hp": 130,
+      "mp": 50,
+      "max_mp": 50,
+      "is_alive": true,
+      "extra_dice": [6, 8],
+      "status_effects": []
+    }
+  ]
+}

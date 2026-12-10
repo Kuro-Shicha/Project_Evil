@@ -1,0 +1,122 @@
+{
+  "world_id": "dark_forest",
+  "title": "迷雾荒野与哥布林巢穴",
+  "genre": "暗黑奇幻",
+  "background_prompt": "这是一个被灰雾与腐化侵蚀的中世纪暗黑奇幻边陲。火把微弱，古老遗迹中潜伏着堕落生物。你的叙事应充满潮湿、压抑、冷峻的剑与魔法质感。",
+  "goal": "穿过迷雾荒野，击败潜伏在深处巢穴的哥布林首领，夺回失落的圣物徽章。",
+  "start_node_id": "node_1",
+  "nodes": [
+    {
+      "node_id": "node_1",
+      "node_name": "起点酒馆",
+      "node_type": "town",
+      "description": "温暖的壁炉噼啪作响，酒馆老板正低声擦拭酒杯。这里是边陲最后的安全区，你可以休整恢复，或踏入北方的迷雾森林与东侧的荒废墓园。",
+      "difficulty": 0,
+      "neighbor_nodes": ["node_2", "node_4"],
+      "enemy_ids": [],
+      "visited": true,
+      "npcs": [
+        {
+          "npc_id": "npc_innkeeper",
+          "name": "老汤姆（酒馆老板）",
+          "role": "酒馆老板",
+          "description": "满手老茧的独眼退役佣兵，熟悉迷雾荒野的每一条岔路。",
+          "dialogue_hint": "提醒旅者北边阴暗山洞有哥布林埋伏，东边墓园通向古桥营地可以避战绕行，最终目标在哥布林祭坛。",
+          "is_alive": true
+        }
+      ]
+    },
+    {
+      "node_id": "node_2",
+      "node_name": "迷雾森林",
+      "node_type": "event",
+      "description": "浓雾笼罩着古树，一片带刺的暗色毒藤封住了前方小径，藤蔓缝隙后隐约闪烁着金属微光。你可以用任何方式应对眼前困境。",
+      "difficulty": 5,
+      "neighbor_nodes": ["node_1", "node_3", "node_5"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "node_3",
+      "node_name": "阴暗山洞",
+      "node_type": "combat",
+      "description": "潮湿的岩壁滴着水珠，一头浑身疤痕的洞穴哥布林正挥舞锈斧挡在通道中央，眼中满是敌意！",
+      "difficulty": 10,
+      "neighbor_nodes": ["node_2", "node_6"],
+      "enemy_ids": ["enemy_goblin"],
+      "visited": false
+    },
+    {
+      "node_id": "node_4",
+      "node_name": "荒废墓园",
+      "node_type": "event",
+      "description": "残破的石碑歪斜在枯草间，一座半开的石棺上刻着模糊的古代铭文，隐约传出低沉的金属共鸣声。",
+      "difficulty": 8,
+      "neighbor_nodes": ["node_1", "node_5"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "node_5",
+      "node_name": "古桥营地",
+      "node_type": "town",
+      "description": "残破石桥下燃着一簇行商留下的余烬，虽简陋却能暂时避开毒雾与野兽，适合喘息休整。",
+      "difficulty": 0,
+      "neighbor_nodes": ["node_2", "node_4", "node_6"],
+      "enemy_ids": [],
+      "visited": false
+    },
+    {
+      "node_id": "node_6",
+      "node_name": "哥布林祭坛",
+      "node_type": "combat",
+      "description": "篝火映照着白骨堆砌的祭坛，披着破烂战甲的哥布林首领正高举染血战锤咆哮，圣物徽章就挂在它胸前！",
+      "difficulty": 15,
+      "neighbor_nodes": ["node_3", "node_5"],
+      "enemy_ids": ["enemy_boss"],
+      "visited": false
+    }
+  ],
+  "enemies": [
+    {
+      "entity_id": "enemy_goblin",
+      "name": "洞穴哥布林",
+      "is_player": false,
+      "attributes": {
+        "strength": 45,
+        "dexterity": 42,
+        "intelligence": 30,
+        "fortune": 35,
+        "will": 35,
+        "tolerance": 40
+      },
+      "hp": 65,
+      "max_hp": 65,
+      "mp": 20,
+      "max_mp": 20,
+      "is_alive": true,
+      "extra_dice": [4, 6],
+      "status_effects": []
+    },
+    {
+      "entity_id": "enemy_boss",
+      "name": "哥布林首领·格鲁克",
+      "is_player": false,
+      "attributes": {
+        "strength": 62,
+        "dexterity": 48,
+        "intelligence": 38,
+        "fortune": 45,
+        "will": 55,
+        "tolerance": 60
+      },
+      "hp": 120,
+      "max_hp": 120,
+      "mp": 40,
+      "max_mp": 40,
+      "is_alive": true,
+      "extra_dice": [6, 6],
+      "status_effects": []
+    }
+  ]
+}

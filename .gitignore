@@ -26,6 +26,7 @@ backend/data/graph_state.json
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
 
 # Editor / OS
 .vscode/
