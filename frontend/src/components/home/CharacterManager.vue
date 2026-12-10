@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Dices, Pencil, Plus, Trash2, User } from 'lucide-vue-next'
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { previewCharacterStats, type CharacterPreviewStats } from '../../api/client'
 import { useGameStore } from '../../stores/gameStore'
 import { ATTR_LABELS, type AttrKey, type CharacterProfile } from '../../types/game'
 
@@ -30,12 +31,39 @@ const statusMsg = ref<string | null>(null)
 const errorMsg = ref<string | null>(null)
 const saving = ref(false)
 
-const usedPoints = computed(() =>
-  attrKeys.reduce((sum, key) => sum + allocation[key], 0),
+// 所有衍生数值（基础值、总点数、最终六维、HP/MP 上限）均由后端接口统一计算返回
+const preview = ref<CharacterPreviewStats | null>(null)
+let previewSeq = 0
+
+async function refreshPreview() {
+  const seq = ++previewSeq
+  try {
+    const res = await previewCharacterStats({ ...allocation })
+    if (seq === previewSeq) {
+      preview.value = res
+    }
+  } catch {
+    // 断连时保留上一次有效预览
+  }
+}
+
+watch(
+  () => ({ ...allocation }),
+  () => {
+    void refreshPreview()
+  },
+  { deep: true },
 )
-const remainingPoints = computed(() => 60 - usedPoints.value)
-const previewHp = computed(() => 60 + (30 + allocation.tolerance))
-const previewMp = computed(() => 20 + Math.floor((30 + allocation.intelligence) / 2))
+
+onMounted(() => {
+  void refreshPreview()
+})
+
+const totalPoints = computed(() => preview.value?.total_points ?? 60)
+const baseAttr = computed(() => preview.value?.base_attr ?? 30)
+const remainingPoints = computed(() => preview.value?.remaining_points ?? 0)
+const previewHp = computed(() => preview.value?.max_hp ?? null)
+const previewMp = computed(() => preview.value?.max_mp ?? null)
 
 function resetForm() {
   editingId.value = null
@@ -63,19 +91,21 @@ function startEdit(profile: CharacterProfile) {
 }
 
 function adjust(key: AttrKey, delta: number) {
+  const maxAlloc = 100 - baseAttr.value
   const next = allocation[key] + delta
-  if (next < 0 || next > 70) return
+  if (next < 0 || next > maxAlloc) return
   if (delta > 0 && remainingPoints.value < delta) return
   allocation[key] = next
 }
 
 function randomize() {
+  const maxAlloc = 100 - baseAttr.value
   for (const key of attrKeys) allocation[key] = 0
-  let left = 60
+  let left = totalPoints.value
   while (left > 0) {
     const key = attrKeys[Math.floor(Math.random() * attrKeys.length)]
     const step = Math.min(left, 5)
-    if (allocation[key] + step <= 70) {
+    if (allocation[key] + step <= maxAlloc) {
       allocation[key] += step
       left -= step
     }
@@ -90,7 +120,7 @@ async function handleSave() {
     return
   }
   if (remainingPoints.value !== 0) {
-    errorMsg.value = `自由属性点必须恰好分配 60 点（当前剩余 ${remainingPoints.value} 点）`
+    errorMsg.value = `自由属性点必须恰好分配 ${totalPoints.value} 点（当前剩余 ${remainingPoints.value} 点）`
     return
   }
 
@@ -241,12 +271,12 @@ async function handleDelete(profile: CharacterProfile) {
           <div class="text-[#9a8f80]">
             剩余自由点数：
             <strong :class="remainingPoints === 0 ? 'text-[#76c89f]' : 'text-[#e5c78e]'">
-              {{ remainingPoints }} / 60
+              {{ remainingPoints }} / {{ totalPoints }}
             </strong>
           </div>
           <div class="mt-1 text-[11px] text-[#7c7265]">
-            初始 HP <strong class="text-[#e69ca2]">{{ previewHp }}</strong> · MP
-            <strong class="text-[#9ec7ec]">{{ previewMp }}</strong>
+            初始 HP <strong class="text-[#e69ca2]">{{ previewHp ?? '--' }}</strong> · MP
+            <strong class="text-[#9ec7ec]">{{ previewMp ?? '--' }}</strong>
           </div>
         </div>
       </div>
@@ -274,8 +304,8 @@ async function handleDelete(profile: CharacterProfile) {
                 {{ ATTR_LABELS[key] }}
               </div>
               <div class="font-mono-rpg mt-0.5 text-[11px] text-[#857b6e]">
-                30 + {{ allocation[key] }} =
-                <strong class="text-[#e5c78e]">{{ 30 + allocation[key] }}</strong>
+                {{ baseAttr }} + {{ allocation[key] }} =
+                <strong class="text-[#e5c78e]">{{ preview?.attributes[key] ?? '--' }}</strong>
               </div>
             </div>
 
@@ -314,7 +344,7 @@ async function handleDelete(profile: CharacterProfile) {
           <div class="mt-2.5 h-1 w-full overflow-hidden bg-[#1a1714]">
             <div
               class="h-full bg-[#c59f60]/75 transition-all duration-200"
-              :style="{ width: `${Math.min(100, 30 + allocation[key])}%` }"
+              :style="{ width: `${Math.min(100, preview?.attributes[key] ?? 0)}%` }"
             />
           </div>
         </div>

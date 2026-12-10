@@ -348,16 +348,21 @@ export class WorldScene extends Phaser.Scene {
       const startY = Math.max(70, h / 2 - ((enemies.length - 1) * 76) / 2)
 
       enemies.forEach((enemy, idx) => {
-        const ey = startY + idx * 78
+        const ey = startY + idx * 82
         const card = this.add.container(panelX, ey)
+        const hasEffects = enemy.is_alive && (enemy.status_effects?.length ?? 0) > 0
+        const cardH = hasEffects ? 72 : 58
 
         const bg = this.add
-          .rectangle(0, 0, 184, 62, enemy.is_alive ? 0x1d1213 : 0x13110f, 0.95)
+          .rectangle(0, 0, 188, cardH, enemy.is_alive ? 0x1d1213 : 0x13110f, 0.95)
           .setStrokeStyle(1.1, enemy.is_alive ? 0xc2414b : 0x453e37, 0.78)
         card.add(bg)
 
+        const topY = hasEffects ? -21 : -14
+        const barY = hasEffects ? -1 : 10
+
         const nameTxt = this.add
-          .text(-80, -15, enemy.is_alive ? enemy.name : `${enemy.name} (阵亡)`, {
+          .text(-82, topY, enemy.is_alive ? enemy.name : `${enemy.name} (阵亡)`, {
             fontSize: '12px',
             fontStyle: 'bold',
             color: enemy.is_alive ? '#f4c7cb' : '#73695e',
@@ -368,7 +373,7 @@ export class WorldScene extends Phaser.Scene {
         card.add(nameTxt)
 
         const hpTxt = this.add
-          .text(80, -15, `${enemy.hp}/${enemy.max_hp}`, {
+          .text(82, topY, `${enemy.hp}/${enemy.max_hp}`, {
             fontSize: '11px',
             color: '#cfc5b4',
             fontFamily: 'monospace',
@@ -377,13 +382,29 @@ export class WorldScene extends Phaser.Scene {
           .setOrigin(1, 0.5)
         card.add(hpTxt)
 
-        const barW = 160
+        const barW = 164
         const ratio = Math.max(0, Math.min(1, enemy.hp / Math.max(1, enemy.max_hp)))
-        const barBg = this.add.rectangle(0, 10, barW, 7, 0x0a0908)
+        const barBg = this.add.rectangle(0, barY, barW, 7, 0x0a0908)
         const barFill = this.add
-          .rectangle(-barW / 2, 10, barW * ratio, 7, enemy.is_alive ? 0xc2414b : 0x453e37)
+          .rectangle(-barW / 2, barY, barW * ratio, 7, enemy.is_alive ? 0xc2414b : 0x453e37)
           .setOrigin(0, 0.5)
         card.add([barBg, barFill])
+
+        if (hasEffects) {
+          const effSummary = enemy.status_effects
+            .slice(0, 2)
+            .map((ef) => `${ef.name}${ef.duration > 0 ? `(${ef.duration}t)` : ''}`)
+            .join(' · ')
+          const effTxt = this.add
+            .text(-82, 20, effSummary, {
+              fontSize: '10px',
+              color: '#e5c78e',
+              fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif',
+              resolution: this.textRes,
+            })
+            .setOrigin(0, 0.5)
+          card.add(effTxt)
+        }
 
         this.enemyLayer.add(card)
       })

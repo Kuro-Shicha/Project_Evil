@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  ChevronRight,
   Compass,
   Cpu,
   FileText,
@@ -42,12 +43,12 @@ const selectedWorld = computed(
   () => store.worlds.find((w) => w.world_id === selectedWorldId.value) ?? null,
 )
 
-const tabs: Array<{ id: HomeTab; label: string; icon: unknown }> = [
-  { id: 'start', label: '开始游戏', icon: Compass },
-  { id: 'characters', label: '人物卡', icon: Users },
-  { id: 'worlds', label: '世界观剧本', icon: Globe2 },
-  { id: 'prompt', label: '叙事提示词', icon: FileText },
-  { id: 'llm', label: '模型配置', icon: Cpu },
+const tabs: Array<{ id: HomeTab; label: string; desc: string; icon: unknown }> = [
+  { id: 'start', label: '开始新游戏', desc: '选择角色与剧本启程', icon: Compass },
+  { id: 'characters', label: '人物卡', desc: '创建与分配六维属性', icon: Users },
+  { id: 'worlds', label: '世界观剧本', desc: '管理或导入剧本配置', icon: Globe2 },
+  { id: 'prompt', label: '叙事提示词', desc: '自定义 DM 行文风格', icon: FileText },
+  { id: 'llm', label: '模型配置', desc: '管理与热切换 LLM', icon: Cpu },
 ]
 
 async function handleStartNew() {
@@ -69,225 +70,272 @@ async function handleStartNew() {
 </script>
 
 <template>
-  <div class="mx-auto flex min-h-screen max-w-[1360px] flex-col gap-5 px-4 py-6 md:px-8 md:py-8">
-    <!-- 典籍扉页顶栏 -->
-    <header class="crpg-panel-ornate flex flex-wrap items-center justify-between gap-4 px-6 py-5">
-      <div class="flex items-center gap-4">
-        <div
-          class="flex h-12 w-12 items-center justify-center border border-[#c59f60]/55 bg-[#1d1811] text-[#e5c78e] shadow-inner"
-        >
-          <Swords class="h-5 w-5" />
+  <!-- 经典 RPG 全屏主菜单：左侧竖排菜单轨 + 右侧全幅内容画布 -->
+  <div class="flex min-h-screen w-full flex-col bg-[#0a0908] lg:h-screen lg:flex-row lg:overflow-hidden">
+    <!-- 左侧竖排游戏主菜单轨 -->
+    <aside
+      class="flex shrink-0 flex-col justify-between border-b border-[#c8a05a]/25 bg-gradient-to-b from-[#13110e] to-[#0c0b09] lg:w-[276px] lg:border-b-0 lg:border-r"
+    >
+      <div>
+        <!-- 游戏标题徽章 -->
+        <div class="border-b border-[#e2ceae]/10 px-6 py-6">
+          <div class="flex items-center gap-3">
+            <div
+              class="flex h-11 w-11 shrink-0 items-center justify-center border border-[#c8a05a]/60 bg-[#201910] text-[#ebcd91] shadow-[inset_0_2px_8px_rgba(0,0,0,0.75)]"
+            >
+              <Swords class="h-5 w-5" />
+            </div>
+            <div>
+              <h1 class="font-serif-rpg text-xl font-bold tracking-[0.16em] text-[#f4e8d1]">
+                PROJECT EVIL
+              </h1>
+              <p class="mt-0.5 text-[11px] text-[#8a7f71]">TRPG 确定性规则沙盒</p>
+            </div>
+          </div>
+
+          <!-- 醒目的「继续游戏」主按钮（存档存在时显示） -->
+          <button
+            v-if="hasActiveSave"
+            type="button"
+            class="crpg-btn-brass mt-5 flex w-full items-center justify-between px-4 py-2.5 text-xs"
+            @click="store.continueAdventure()"
+          >
+            <span class="inline-flex items-center gap-2">
+              <Play class="h-3.5 w-3.5 fill-current" />
+              继续当前对局
+            </span>
+            <span class="font-mono-rpg text-[10.5px] opacity-80">
+              v{{ store.snapshot?.world.version }}
+            </span>
+          </button>
         </div>
-        <div>
-          <h1 class="font-serif-rpg text-2xl font-bold tracking-[0.16em] text-[#f3e7cf]">
-            PROJECT EVIL
-          </h1>
-          <p class="mt-0.5 text-xs text-[#9a8f80]">
-            TRPG 沙盒 · 剧本、人物卡与模型管理
-          </p>
-        </div>
+
+        <!-- 经典 RPG 竖排菜单列表 -->
+        <nav class="flex flex-row overflow-x-auto p-2 lg:flex-col lg:space-y-1 lg:overflow-visible lg:p-3">
+          <button
+            v-for="tab in tabs"
+            :key="tab.id"
+            type="button"
+            class="group relative flex shrink-0 items-center justify-between px-3.5 py-2.5 text-left transition lg:w-full"
+            :class="
+              activeTab === tab.id
+                ? 'border border-[#c8a05a]/45 bg-[#201a11] text-[#f4e7cd] shadow-[inset_3px_0_0_#c8a05a]'
+                : 'border border-transparent text-[#988e7f] hover:bg-[#171512] hover:text-[#dfd6c7]'
+            "
+            @click="activeTab = tab.id"
+          >
+            <div class="flex items-center gap-2.5">
+              <component
+                :is="tab.icon"
+                class="h-4 w-4 shrink-0"
+                :class="activeTab === tab.id ? 'text-[#ebcd91]' : 'text-[#7c7265] group-hover:text-[#c8a05a]'"
+              />
+              <div>
+                <div class="font-serif-rpg text-sm font-bold leading-tight">{{ tab.label }}</div>
+                <div class="mt-0.5 hidden text-[10.5px] text-[#7c7265] lg:block">{{ tab.desc }}</div>
+              </div>
+            </div>
+            <ChevronRight
+              class="hidden h-3.5 w-3.5 transition lg:block"
+              :class="activeTab === tab.id ? 'translate-x-0.5 text-[#c8a05a]' : 'opacity-0 group-hover:opacity-60'"
+            />
+          </button>
+        </nav>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2.5">
+      <!-- 底部模型连接状态卡 -->
+      <div class="hidden border-t border-[#e2ceae]/10 p-4 lg:block">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs transition"
+          class="flex w-full items-center justify-between border px-3 py-2 text-left text-xs transition"
           :class="
             store.activeLLM
-              ? 'border-[#4e8f6d]/45 bg-[#15241c] text-[#a3dec0] hover:border-[#67b88f]/70'
-              : 'border-[#c2414b]/50 bg-[#261215] text-[#f3b6bc] hover:border-[#e06c75]'
+              ? 'border-[#4e8f6d]/40 bg-[#13221a] text-[#9ee0be] hover:border-[#67b88f]/70'
+              : 'border-[#c2414b]/50 bg-[#241114] text-[#f3b6bc] hover:border-[#e35d67]'
           "
           @click="activeTab = 'llm'"
         >
-          <Cpu class="h-3.5 w-3.5" />
-          <span v-if="store.activeLLM">
-            {{ store.activeLLM.name }}
-            <span class="font-mono-rpg ml-1 opacity-75">({{ store.activeLLM.model }})</span>
-          </span>
-          <span v-else>未配置模型</span>
-        </button>
-
-        <button
-          v-if="hasActiveSave"
-          type="button"
-          class="crpg-btn-ghost inline-flex items-center gap-2 border-[#c59f60]/55 bg-[#221c13] px-4 py-1.5 text-xs font-semibold text-[#f2e4c7]"
-          @click="store.continueAdventure()"
-        >
-          <Play class="h-3.5 w-3.5 text-[#e5c78e]" />
-          继续当前对局 (v{{ store.snapshot?.world.version }})
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 font-semibold">
+              <Cpu class="h-3.5 w-3.5 shrink-0" />
+              <span class="truncate">{{ store.activeLLM ? store.activeLLM.name : '未配置模型' }}</span>
+            </div>
+            <div class="font-mono-rpg mt-0.5 truncate text-[10.5px] opacity-75">
+              {{ store.activeLLM ? store.activeLLM.model : '点击前往配置 LLM' }}
+            </div>
+          </div>
+          <span
+            class="h-2 w-2 shrink-0 rounded-full"
+            :class="store.activeLLM ? 'bg-[#67b88f]' : 'bg-[#e35d67]'"
+          />
         </button>
       </div>
-    </header>
+    </aside>
 
-    <!-- 罗马数字章节导航栏 -->
-    <nav class="flex flex-wrap border-b border-[#e0ceb1]/14 bg-[#12100d] px-2">
-      <button
-        v-for="tab in tabs"
-        :key="tab.id"
-        type="button"
-        class="relative inline-flex items-center gap-2 px-4 py-3 text-xs font-medium tracking-wide transition"
-        :class="
-          activeTab === tab.id
-            ? 'text-[#f3e6cc]'
-            : 'text-[#8a7f71] hover:text-[#d5cbb9]'
-        "
-        @click="activeTab = tab.id"
-      >
-        <component :is="tab.icon" class="h-3.5 w-3.5 opacity-85" />
-        <span>{{ tab.label }}</span>
-        <span
-          v-if="activeTab === tab.id"
-          class="absolute inset-x-2 bottom-0 h-[2px] bg-[#c59f60]"
-        />
-      </button>
-    </nav>
-
-    <!-- 章节 I：开启远征 -->
-    <section v-if="activeTab === 'start'" class="crpg-panel space-y-6 p-6">
-      <div class="grid gap-6 lg:grid-cols-2">
-        <!-- 左卷：人物名册遴选 -->
-        <div class="space-y-3.5">
-          <div class="flex items-center justify-between border-b border-[#e0ceb1]/12 pb-2.5">
-            <h2 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">1. 选择人物卡</h2>
-            <button
-              type="button"
-              class="text-xs text-[#c59f60] transition hover:text-[#f0e2c6]"
-              @click="activeTab = 'characters'"
-            >
-              管理人物卡 →
-            </button>
+    <!-- 右侧主内容舞台 -->
+    <main class="min-h-0 flex-1 overflow-y-auto p-5 lg:p-8">
+      <div class="mx-auto max-w-[1180px]">
+        <!-- 页面：开始新游戏 -->
+        <section v-if="activeTab === 'start'" class="space-y-6">
+          <div class="border-b border-[#e2ceae]/12 pb-3.5">
+            <h2 class="font-serif-rpg text-xl font-bold tracking-wide text-[#f2e7d3]">
+              开始新游戏
+            </h2>
+            <p class="mt-1 text-xs text-[#8a7f71]">
+              选择人物卡与世界观剧本，系统将按分层算法生成全新随机地图并开启冒险。
+            </p>
           </div>
 
-          <div class="grid gap-2.5">
-            <button
-              v-for="ch in store.characters"
-              :key="ch.profile_id"
-              type="button"
-              class="relative border p-4 text-left transition"
-              :class="
-                selectedCharacterId === ch.profile_id
-                  ? 'border-[#c59f60]/80 bg-gradient-to-r from-[#231c13] to-[#171410] shadow-[inset_3px_0_0_#c59f60]'
-                  : 'border-[#e0ceb1]/10 bg-[#110f0d] hover:border-[#e0ceb1]/25 hover:bg-[#161411]'
-              "
-              @click="selectedCharacterId = ch.profile_id"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-serif-rpg text-base font-bold text-[#f2e7d3]">{{ ch.name }}</span>
-                <span class="font-mono-rpg text-xs text-[#9a8f80]">
-                  HP <strong class="text-[#e69ca2]">{{ ch.max_hp }}</strong> · MP
-                  <strong class="text-[#9ec7ec]">{{ ch.max_mp }}</strong>
-                </span>
-              </div>
-              <p v-if="ch.bio" class="mt-1.5 text-xs leading-relaxed text-[#9a8f80]">
-                {{ ch.bio }}
-              </p>
-              <div class="font-mono-rpg mt-3 grid grid-cols-6 gap-1.5 text-center text-[11px]">
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  力 <strong class="text-[#e5c78e]">{{ ch.attributes.strength }}</strong>
-                </span>
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  敏 <strong class="text-[#e5c78e]">{{ ch.attributes.dexterity }}</strong>
-                </span>
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  智 <strong class="text-[#e5c78e]">{{ ch.attributes.intelligence }}</strong>
-                </span>
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  运 <strong class="text-[#e5c78e]">{{ ch.attributes.fortune }}</strong>
-                </span>
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  意 <strong class="text-[#e5c78e]">{{ ch.attributes.will }}</strong>
-                </span>
-                <span class="border border-[#e0ceb1]/10 bg-[#0b0a08] py-1 text-[#dfd6c7]">
-                  耐 <strong class="text-[#e5c78e]">{{ ch.attributes.tolerance }}</strong>
-                </span>
-              </div>
-            </button>
-          </div>
-        </div>
-
-        <!-- 右卷：世界观剧本择定 -->
-        <div class="space-y-3.5">
-          <div class="flex items-center justify-between border-b border-[#e0ceb1]/12 pb-2.5">
-            <h2 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">2. 选择世界观剧本</h2>
-            <button
-              type="button"
-              class="text-xs text-[#c59f60] transition hover:text-[#f0e2c6]"
-              @click="activeTab = 'worlds'"
-            >
-              编辑 / 导入剧本 →
-            </button>
-          </div>
-
-          <div class="grid gap-2.5">
-            <button
-              v-for="w in store.worlds"
-              :key="w.world_id"
-              type="button"
-              class="relative border p-4 text-left transition"
-              :class="
-                selectedWorldId === w.world_id
-                  ? 'border-[#c59f60]/80 bg-gradient-to-r from-[#231c13] to-[#171410] shadow-[inset_3px_0_0_#c59f60]'
-                  : 'border-[#e0ceb1]/10 bg-[#110f0d] hover:border-[#e0ceb1]/25 hover:bg-[#161411]'
-              "
-              @click="selectedWorldId = w.world_id"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-serif-rpg text-base font-bold text-[#f2e7d3]">{{ w.title }}</span>
-                <span
-                  class="border border-[#c59f60]/40 bg-[#261e13] px-2 py-0.5 text-[10.5px] text-[#e5c78e]"
+          <div class="grid gap-6 lg:grid-cols-2">
+            <!-- 选择人物卡 -->
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="font-serif-rpg text-sm font-bold text-[#ebcd91]">1. 选择人物卡</h3>
+                <button
+                  type="button"
+                  class="text-xs text-[#c8a05a] transition hover:text-[#f2e5cb]"
+                  @click="activeTab = 'characters'"
                 >
-                  {{ w.genre }}
-                </span>
+                  管理人物卡 →
+                </button>
               </div>
-              <p class="mt-1.5 text-xs leading-relaxed text-[#9a8f80]">{{ w.goal }}</p>
-              <div class="font-mono-rpg mt-3 flex items-center gap-2 text-[11px] text-[#7c7265]">
-                <span>{{ w.node_count }} 节点</span>
-                <span>·</span>
-                <span>{{ w.enemy_count }} 敌人</span>
+
+              <div class="grid gap-2.5">
+                <button
+                  v-for="ch in store.characters"
+                  :key="ch.profile_id"
+                  type="button"
+                  class="border p-4 text-left transition"
+                  :class="
+                    selectedCharacterId === ch.profile_id
+                      ? 'border-[#c8a05a]/80 bg-gradient-to-r from-[#231c12] to-[#161411] shadow-[inset_3px_0_0_#c8a05a]'
+                      : 'border-[#e2ceae]/12 bg-[#12100e] hover:border-[#e2ceae]/25 hover:bg-[#171512]'
+                  "
+                  @click="selectedCharacterId = ch.profile_id"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-serif-rpg text-base font-bold text-[#f2e7d3]">
+                      {{ ch.name }}
+                    </span>
+                    <span class="font-mono-rpg text-xs text-[#988e7f]">
+                      HP <strong class="text-[#e89ea4]">{{ ch.max_hp }}</strong> · MP
+                      <strong class="text-[#9ec7ec]">{{ ch.max_mp }}</strong>
+                    </span>
+                  </div>
+                  <p v-if="ch.bio" class="mt-1.5 text-xs leading-relaxed text-[#988e7f]">
+                    {{ ch.bio }}
+                  </p>
+                  <div class="font-mono-rpg mt-3 grid grid-cols-6 gap-1.5 text-center text-[11px]">
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      力 <strong class="text-[#ebcd91]">{{ ch.attributes.strength }}</strong>
+                    </span>
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      敏 <strong class="text-[#ebcd91]">{{ ch.attributes.dexterity }}</strong>
+                    </span>
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      智 <strong class="text-[#ebcd91]">{{ ch.attributes.intelligence }}</strong>
+                    </span>
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      运 <strong class="text-[#ebcd91]">{{ ch.attributes.fortune }}</strong>
+                    </span>
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      意 <strong class="text-[#ebcd91]">{{ ch.attributes.will }}</strong>
+                    </span>
+                    <span class="border border-[#e2ceae]/10 bg-[#0a0908] py-1 text-[#dfd6c7]">
+                      耐 <strong class="text-[#ebcd91]">{{ ch.attributes.tolerance }}</strong>
+                    </span>
+                  </div>
+                </button>
               </div>
+            </div>
+
+            <!-- 选择世界观剧本 -->
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="font-serif-rpg text-sm font-bold text-[#ebcd91]">2. 选择世界观剧本</h3>
+                <button
+                  type="button"
+                  class="text-xs text-[#c8a05a] transition hover:text-[#f2e5cb]"
+                  @click="activeTab = 'worlds'"
+                >
+                  编辑 / 导入剧本 →
+                </button>
+              </div>
+
+              <div class="grid gap-2.5">
+                <button
+                  v-for="w in store.worlds"
+                  :key="w.world_id"
+                  type="button"
+                  class="border p-4 text-left transition"
+                  :class="
+                    selectedWorldId === w.world_id
+                      ? 'border-[#c8a05a]/80 bg-gradient-to-r from-[#231c12] to-[#161411] shadow-[inset_3px_0_0_#c8a05a]'
+                      : 'border-[#e2ceae]/12 bg-[#12100e] hover:border-[#e2ceae]/25 hover:bg-[#171512]'
+                  "
+                  @click="selectedWorldId = w.world_id"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-serif-rpg text-base font-bold text-[#f2e7d3]">
+                      {{ w.title }}
+                    </span>
+                    <span
+                      class="border border-[#c8a05a]/40 bg-[#251d11] px-2 py-0.5 text-[10.5px] text-[#ebcd91]"
+                    >
+                      {{ w.genre }}
+                    </span>
+                  </div>
+                  <p class="mt-1.5 text-xs leading-relaxed text-[#988e7f]">{{ w.goal }}</p>
+                  <div class="font-mono-rpg mt-3 flex items-center gap-2 text-[11px] text-[#7c7265]">
+                    <span>分层随机地图</span>
+                    <span>·</span>
+                    <span>预设敌人 {{ w.enemy_count }}</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="startError"
+            class="border border-[#c2414b]/50 bg-[#261215] px-3.5 py-2 text-xs text-[#f3b6bc]"
+          >
+            {{ startError }}
+          </div>
+
+          <!-- 底部出征确认条 -->
+          <div
+            class="crpg-panel flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+          >
+            <div class="space-y-0.5 text-xs">
+              <div class="font-serif-rpg text-sm text-[#e8dcc6]">
+                当前选择：
+                <strong class="text-[#f4e7cd]">{{ selectedCharacter?.name ?? '未选角色' }}</strong>
+                <span class="mx-1.5 text-[#c8a05a]">×</span>
+                <strong class="text-[#f4e7cd]">《{{ selectedWorld?.title ?? '未选剧本' }}》</strong>
+              </div>
+              <p class="text-[11px] text-[#7c7265]">
+                开始新局会重置当前对局进度，人物卡、剧本与模型配置不受影响。
+              </p>
+            </div>
+
+            <button
+              type="button"
+              :disabled="store.isLoading"
+              class="crpg-btn-brass inline-flex items-center gap-2 px-7 py-2.5 text-sm disabled:opacity-40"
+              @click="handleStartNew"
+            >
+              <Sparkles class="h-4 w-4" />
+              {{ store.isLoading ? '加载中...' : '开始新局' }}
             </button>
           </div>
-        </div>
+        </section>
+
+        <CharacterManager v-else-if="activeTab === 'characters'" />
+        <WorldManager v-else-if="activeTab === 'worlds'" />
+        <PromptManager v-else-if="activeTab === 'prompt'" />
+        <LLMManager v-else-if="activeTab === 'llm'" />
       </div>
-
-      <div
-        v-if="startError"
-        class="border border-[#c2414b]/50 bg-[#261215] px-3.5 py-2 text-xs text-[#f3b6bc]"
-      >
-        {{ startError }}
-      </div>
-
-      <!-- 底部远征契约结算栏 -->
-      <div
-        class="flex flex-wrap items-center justify-between gap-4 border-t border-[#e0ceb1]/12 bg-[#0f0e0b] px-4 py-3.5"
-      >
-        <div class="space-y-0.5 text-xs">
-          <div class="font-serif-rpg text-sm text-[#e8dcc6]">
-            当前选择：
-            <strong class="text-[#f3e5c8]">{{ selectedCharacter?.name ?? '未选角色' }}</strong>
-            <span class="mx-1.5 text-[#c59f60]">×</span>
-            <strong class="text-[#f3e5c8]">《{{ selectedWorld?.title ?? '未选剧本' }}》</strong>
-          </div>
-          <p class="text-[11px] text-[#7c7265]">
-            开始新局会重置当前进度，人物卡、剧本与模型配置不受影响。
-          </p>
-        </div>
-
-        <button
-          type="button"
-          :disabled="store.isLoading"
-          class="crpg-btn-brass inline-flex items-center gap-2 px-7 py-2.5 text-sm disabled:opacity-40"
-          @click="handleStartNew"
-        >
-          <Sparkles class="h-4 w-4" />
-          {{ store.isLoading ? '加载中...' : '开始新局' }}
-        </button>
-      </div>
-    </section>
-
-    <CharacterManager v-else-if="activeTab === 'characters'" />
-    <WorldManager v-else-if="activeTab === 'worlds'" />
-    <PromptManager v-else-if="activeTab === 'prompt'" />
-    <LLMManager v-else-if="activeTab === 'llm'" />
+    </main>
   </div>
 </template>

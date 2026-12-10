@@ -1,37 +1,29 @@
 <script setup lang="ts">
-import { Compass, Home, Lock, Maximize2, Minimize2, Sparkles, Swords } from 'lucide-vue-next'
+import { Compass, Flag, Lock, Swords } from 'lucide-vue-next'
 import Phaser from 'phaser'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { WorldScene } from '../game/WorldScene'
 import { useGameStore } from '../stores/gameStore'
-import { EVENT_TYPE_META, NODE_TYPE_META, type NodeType } from '../types/game'
 
 const store = useGameStore()
 const containerRef = ref<HTMLDivElement | null>(null)
-const expanded = ref(false)
 
 let game: Phaser.Game | null = null
 let scene: WorldScene | null = null
 let resizeObserver: ResizeObserver | null = null
 
-const currentNode = computed(() => store.snapshot?.current_node ?? null)
+const worldMeta = computed(() => store.snapshot?.world_meta ?? null)
 const canMove = computed(() => store.snapshot?.can_move ?? true)
 const moveLockReason = computed(() => store.snapshot?.move_lock_reason ?? null)
 const aliveEnemyCount = computed(
   () => (store.snapshot?.node_enemies ?? []).filter((e) => e.is_alive).length,
 )
 
-function nodeIcon(type: NodeType) {
-  if (type === 'town') return Home
-  if (type === 'combat') return Swords
-  return Sparkles
-}
-
 function syncCanvasSize() {
   if (!containerRef.value || !game || !scene) return
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(300, Math.floor(containerRef.value.clientWidth))
-  const h = Math.max(170, Math.floor(containerRef.value.clientHeight))
+  const h = Math.max(200, Math.floor(containerRef.value.clientHeight))
   game.scale.resize(Math.round(w * dpr), Math.round(h * dpr))
   if (game.canvas) {
     game.canvas.style.width = `${w}px`
@@ -40,16 +32,11 @@ function syncCanvasSize() {
   scene.setViewport(w, h, dpr)
 }
 
-function toggleExpand() {
-  expanded.value = !expanded.value
-  nextTick(() => syncCanvasSize())
-}
-
 onMounted(() => {
   if (!containerRef.value) return
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(300, Math.floor(containerRef.value.clientWidth))
-  const h = Math.max(170, Math.floor(containerRef.value.clientHeight))
+  const h = Math.max(200, Math.floor(containerRef.value.clientHeight))
 
   scene = new WorldScene()
   scene.setNodeClickHandler((nodeId: string, nodeName: string, visited: boolean) => {
@@ -116,88 +103,59 @@ watch(
 </script>
 
 <template>
-  <section class="crpg-panel flex shrink-0 flex-col overflow-hidden">
-    <!-- 顶部疆域铭牌条 -->
-    <div
-      class="flex items-center justify-between gap-2 border-b border-[#e0ceb1]/12 bg-[#110f0d] px-3.5 py-2"
-    >
-      <div class="flex min-w-0 items-center gap-2">
-        <span class="crpg-kicker">地图</span>
-        <template v-if="currentNode">
-          <span class="text-[#665d52]">·</span>
-          <span
-            class="inline-flex items-center gap-1 border px-2 py-0.5 text-[10.5px] font-medium"
-            :class="NODE_TYPE_META[currentNode.node_type].badgeClass"
-          >
-            <component :is="nodeIcon(currentNode.node_type)" class="h-3 w-3" />
-            {{ NODE_TYPE_META[currentNode.node_type].label }}
-          </span>
-          <span class="font-serif-rpg truncate text-sm font-bold text-[#f0e5d1]">
-            {{ currentNode.node_name }}
-          </span>
-        </template>
-      </div>
+  <section class="relative w-full overflow-hidden bg-[#0e0c0a]">
+    <!-- 全幅 Phaser 3 游戏视口 -->
+    <div ref="containerRef" class="h-full w-full" />
 
-      <div class="flex shrink-0 items-center gap-2">
-        <span
-          v-if="currentNode?.active_event"
-          class="hidden border px-2 py-0.5 text-[10.5px] font-medium sm:inline-flex"
-          :class="
-            currentNode.event_resolved
-              ? 'border-[#e0ceb1]/14 bg-[#14120f] text-[#7c7265]'
-              : EVENT_TYPE_META[currentNode.active_event.event_type].badgeClass
-          "
-        >
-          {{ currentNode.active_event.title }} · {{ currentNode.event_resolved ? '已结束' : '进行中' }}
-        </span>
-        <span
-          v-if="aliveEnemyCount > 0"
-          class="border border-[#c2414b]/50 bg-[#2a1316] px-2 py-0.5 text-[10.5px] font-semibold text-[#f3a8ae]"
-        >
-          敌人 ×{{ aliveEnemyCount }}
-        </span>
-        <span
-          v-if="currentNode"
-          class="font-mono-rpg border border-[#e0ceb1]/12 bg-[#0b0a08] px-2 py-0.5 text-[10.5px] text-[#9a8f80]"
-        >
-          难度 +{{ currentNode.difficulty }}
-        </span>
-        <button
-          type="button"
-          :title="expanded ? '收起地图' : '展开地图'"
-          class="crpg-btn-ghost p-1 text-[#9a8f80]"
-          @click="toggleExpand"
-        >
-          <Minimize2 v-if="expanded" class="h-3.5 w-3.5" />
-          <Maximize2 v-else class="h-3.5 w-3.5" />
-        </button>
+    <!-- 左上角悬浮任务目标条 -->
+    <div
+      v-if="worldMeta?.goal"
+      class="pointer-events-none absolute left-3.5 top-3 max-w-[70%]"
+    >
+      <div
+        class="inline-flex items-center gap-1.5 border border-[#c8a05a]/25 bg-[#0c0b09]/85 px-2.5 py-1 text-[11px] text-[#cfc5b4] backdrop-blur-[2px]"
+      >
+        <Flag class="h-3 w-3 shrink-0 text-[#c8a05a]" />
+        <span class="truncate">{{ worldMeta.goal }}</span>
       </div>
     </div>
 
-    <!-- Phaser 3 超清画布区 -->
-    <div
-      class="relative w-full transition-[height] duration-200"
-      :class="expanded ? 'h-[310px] xl:h-[340px]' : 'h-[210px] xl:h-[236px]'"
-    >
-      <div ref="containerRef" class="h-full w-full" />
+    <!-- 右上角战斗敌情警示 -->
+    <div v-if="aliveEnemyCount > 0" class="pointer-events-none absolute right-3.5 top-3">
+      <span
+        class="inline-flex items-center gap-1.5 border border-[#c2414b]/60 bg-[#2a1215]/92 px-2.5 py-1 text-[11px] font-semibold text-[#f3b2b8]"
+      >
+        <Swords class="h-3.5 w-3.5 text-[#e35d67]" />
+        战斗中 · 存活敌人 ×{{ aliveEnemyCount }}
+      </span>
+    </div>
 
-      <!-- 左下角通行状态印记 -->
-      <div class="pointer-events-none absolute bottom-2.5 left-3">
-        <span
-          v-if="!canMove && moveLockReason"
-          class="inline-flex items-center gap-1.5 border border-[#c59f60]/45 bg-[#12100d]/92 px-2.5 py-1 text-[11px] text-[#e5c78e]"
-        >
-          <Lock class="h-3 w-3 text-[#c59f60]" />
-          {{ moveLockReason }}
-        </span>
-        <span
-          v-else
-          class="inline-flex items-center gap-1.5 border border-[#e0ceb1]/12 bg-[#0e0c0a]/88 px-2.5 py-1 text-[11px] text-[#9a8f80]"
-        >
-          <Compass class="h-3 w-3 text-[#c59f60]" />
-          点击高亮节点移动
-        </span>
-      </div>
+    <!-- 左下角移动 / 锁定提示 -->
+    <div class="pointer-events-none absolute bottom-3 left-3.5">
+      <span
+        v-if="!canMove && moveLockReason"
+        class="inline-flex items-center gap-1.5 border border-[#c8a05a]/50 bg-[#12100d]/92 px-2.5 py-1 text-[11px] text-[#ebcd91]"
+      >
+        <Lock class="h-3 w-3 shrink-0 text-[#c8a05a]" />
+        {{ moveLockReason }}
+      </span>
+      <span
+        v-else
+        class="inline-flex items-center gap-1.5 border border-[#e2ceae]/14 bg-[#0c0b09]/85 px-2.5 py-1 text-[11px] text-[#988e7f]"
+      >
+        <Compass class="h-3 w-3 text-[#c8a05a]" />
+        点击亮起节点探索移动
+      </span>
+    </div>
+
+    <!-- 右下角节点图例 -->
+    <div
+      class="pointer-events-none absolute bottom-3 right-3.5 hidden items-center gap-2.5 border border-[#e2ceae]/10 bg-[#0c0b09]/80 px-2.5 py-1 text-[10px] text-[#857b6e] md:flex"
+    >
+      <span><strong class="text-[#98d8b7]">营</strong> 城镇</span>
+      <span><strong class="text-[#e7ca94]">奇</strong> 事件</span>
+      <span><strong class="text-[#f3a8ae]">战</strong> 战斗</span>
+      <span><strong class="text-[#f3a8ae]">终</strong> 终局</span>
     </div>
   </section>
 </template>

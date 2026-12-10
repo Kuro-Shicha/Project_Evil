@@ -2,120 +2,83 @@
 
 @layer base {
   :root {
-    --bg-void: #0b0a09;
-    --bg-folio: #13110f;
-    --bg-folio-alt: #171512;
-    --bg-scroll: #151310;
-    --bg-inset: #0c0b09;
+    --bg-void: #0a0908;
+    --bg-hud: #0d0c0a;
+    --bg-dock: #13110e;
+    --bg-tape: #151310;
+    --bg-inset: #090807;
 
-    --ink-primary: #ebe3d5;
-    --ink-body: #dfd6c7;
-    --ink-muted: #9a8f80;
-    --ink-dim: #665d52;
+    --ink-primary: #eee6d8;
+    --ink-body: #e0d8c9;
+    --ink-muted: #988e7f;
+    --ink-dim: #635a4f;
 
-    --brass: #c59f60;
-    --brass-bright: #e5c78e;
-    --brass-deep: #8c6d3b;
+    --brass: #c8a05a;
+    --brass-bright: #ebcd91;
+    --brass-deep: #856634;
 
-    --crimson: #c2414b;
-    --aether: #4984b8;
-    --verdant: #45936c;
+    --crimson: #b8323c;
+    --crimson-bright: #e35d67;
+    --aether: #2f699e;
+    --aether-bright: #64a7e3;
+    --verdant: #3f8f6b;
 
-    --border-hairline: rgba(224, 206, 177, 0.11);
-    --border-strong: rgba(224, 206, 177, 0.2);
-    --border-brass: rgba(197, 159, 96, 0.42);
+    --bevel-line: rgba(226, 206, 174, 0.12);
+    --bevel-brass: rgba(200, 160, 90, 0.34);
   }
 
+  html,
   body {
     background-color: var(--bg-void);
     color: var(--ink-body);
     font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", system-ui, sans-serif;
+  }
+
+  body {
     background-image:
-      radial-gradient(ellipse 75% 50% at 18% 0%, rgba(197, 159, 96, 0.06), transparent 65%),
-      radial-gradient(ellipse 60% 50% at 88% 100%, rgba(120, 34, 42, 0.07), transparent 65%),
-      repeating-linear-gradient(
-        0deg,
-        rgba(255, 248, 235, 0.008) 0px,
-        rgba(255, 248, 235, 0.008) 1px,
-        transparent 1px,
-        transparent 3px
-      );
+      radial-gradient(ellipse 65% 45% at 22% 10%, rgba(200, 160, 90, 0.055), transparent 65%),
+      radial-gradient(ellipse 55% 45% at 85% 90%, rgba(135, 32, 42, 0.065), transparent 65%);
     background-attachment: fixed;
   }
 }
 
-/* 衬线书卷字体：用于标题、叙事正文、剧本名 */
 .font-serif-rpg {
   font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "Georgia", serif;
 }
 
-/* 等宽数据字体：用于检定公式、属性数值、配置代码 */
 .font-mono-rpg {
   font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
 }
 
-/* 暗黑古典面板：去大圆角与廉价毛玻璃，采用微切角与古铜细线框 */
+/* RPG 客户端面板：硬朗金属斜切边框，去网页悬浮大卡片感 */
 .crpg-panel {
   position: relative;
-  background: linear-gradient(180deg, #151310 0%, #100f0d 100%);
-  border: 1px solid var(--border-hairline);
-  border-radius: 3px;
-  box-shadow:
-    0 14px 34px -16px rgba(0, 0, 0, 0.85),
-    inset 0 1px 0 rgba(235, 220, 194, 0.04);
+  background: linear-gradient(180deg, #161411 0%, #110f0d 100%);
+  border: 1px solid var(--bevel-line);
+  box-shadow: inset 0 1px 0 rgba(238, 224, 198, 0.05);
 }
 
-/* 带有四角古典刻度装饰的主面板 */
 .crpg-panel-ornate {
   position: relative;
-  background: linear-gradient(180deg, #161411 0%, #110f0d 100%);
-  border: 1px solid rgba(197, 159, 96, 0.22);
-  border-radius: 3px;
+  background: linear-gradient(180deg, #171512 0%, #100e0c 100%);
+  border: 1px solid rgba(200, 160, 90, 0.32);
   box-shadow:
-    0 18px 40px -16px rgba(0, 0, 0, 0.9),
-    inset 0 0 0 1px rgba(235, 220, 194, 0.03);
+    0 20px 50px -16px rgba(0, 0, 0, 0.92),
+    inset 0 1px 0 rgba(242, 224, 188, 0.08);
 }
 
-.crpg-panel-ornate::before,
-.crpg-panel-ornate::after {
-  content: "";
-  position: absolute;
-  pointer-events: none;
-  inset: 3px;
-  border-radius: 1px;
-}
-
-.crpg-panel-ornate::before {
-  border-top: 1px solid rgba(197, 159, 96, 0.12);
-  border-bottom: 1px solid rgba(197, 159, 96, 0.08);
-}
-
-/* 极乐迪斯科风纵向叙事书卷底板 */
-.crpg-scroll-surface {
-  background:
-    radial-gradient(ellipse 90% 45% at 50% 0%, rgba(197, 159, 96, 0.045), transparent 70%),
-    linear-gradient(180deg, #161411 0%, #12100e 50%, #0f0e0c 100%);
-  border: 1px solid rgba(197, 159, 96, 0.24);
-  border-radius: 3px;
-  box-shadow:
-    0 20px 48px -18px rgba(0, 0, 0, 0.92),
-    inset 0 1px 0 rgba(235, 220, 194, 0.06);
-}
-
-/* 凹陷式输入与代码容器 */
+/* 凹陷式游戏槽位/输入框 */
 .crpg-inset {
   background-color: var(--bg-inset);
-  border: 1px solid var(--border-hairline);
-  border-radius: 2px;
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(226, 206, 174, 0.11);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
 }
 
 .crpg-input {
-  background-color: #0b0a08;
-  border: 1px solid rgba(224, 206, 177, 0.14);
-  border-radius: 2px;
+  background-color: #090807;
+  border: 1px solid rgba(226, 206, 174, 0.16);
   color: var(--ink-primary);
-  transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
 .crpg-input::placeholder {
@@ -124,85 +87,92 @@
 
 .crpg-input:focus {
   outline: none;
-  border-color: rgba(197, 159, 96, 0.68);
-  background-color: #0e0d0a;
-  box-shadow: 0 0 0 1px rgba(197, 159, 96, 0.18);
+  border-color: rgba(200, 160, 90, 0.72);
+  background-color: #0e0c0a;
+  box-shadow: 0 0 0 1px rgba(200, 160, 90, 0.22);
 }
 
-/* 哑光锻造黄铜主按钮 */
+/* 暗黑地牢 / 杀戮尖塔风格分段刻度血蓝条遮罩 */
+.rpg-bar-track {
+  position: relative;
+  background-color: #080706;
+  border: 1px solid rgba(226, 206, 174, 0.16);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.85);
+}
+
+.rpg-bar-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0,
+    transparent calc(10% - 1px),
+    rgba(0, 0, 0, 0.42) calc(10% - 1px),
+    rgba(0, 0, 0, 0.42) 10%
+  );
+}
+
+/* 锻造黄铜确认按钮 */
 .crpg-btn-brass {
-  background: linear-gradient(180deg, #d3ae6e 0%, #ab8447 100%);
-  color: #14100a;
-  border: 1px solid #e4c68d;
-  border-radius: 2px;
+  background: linear-gradient(180deg, #d7b26d 0%, #a98142 100%);
+  color: #140f09;
+  border: 1px solid #eccf95;
   font-weight: 700;
   letter-spacing: 0.04em;
   box-shadow:
-    0 4px 14px -4px rgba(197, 159, 96, 0.4),
-    inset 0 1px 0 rgba(255, 246, 224, 0.45);
-  transition: all 0.16s ease;
+    0 3px 12px -3px rgba(200, 160, 90, 0.45),
+    inset 0 1px 0 rgba(255, 248, 228, 0.5);
+  transition: all 0.14s ease;
 }
 
 .crpg-btn-brass:hover:not(:disabled) {
-  background: linear-gradient(180deg, #dfc085 0%, #ba9252 100%);
+  background: linear-gradient(180deg, #e2c282 0%, #ba904e 100%);
   box-shadow:
-    0 6px 18px -4px rgba(197, 159, 96, 0.55),
-    inset 0 1px 0 rgba(255, 246, 224, 0.6);
+    0 4px 16px -3px rgba(200, 160, 90, 0.6),
+    inset 0 1px 0 rgba(255, 248, 228, 0.65);
 }
 
 .crpg-btn-brass:active:not(:disabled) {
   transform: translateY(0.5px);
 }
 
-/* 次级古铜幽灵按钮 */
+/* 次级冷铁按钮 */
 .crpg-btn-ghost {
-  background-color: rgba(235, 227, 213, 0.03);
-  border: 1px solid rgba(224, 206, 177, 0.15);
-  border-radius: 2px;
-  color: #cfc5b4;
-  transition: all 0.16s ease;
+  background-color: rgba(238, 230, 216, 0.035);
+  border: 1px solid rgba(226, 206, 174, 0.16);
+  color: #d2c8b8;
+  transition: all 0.14s ease;
 }
 
 .crpg-btn-ghost:hover:not(:disabled) {
-  background-color: rgba(197, 159, 96, 0.1);
-  border-color: rgba(197, 159, 96, 0.48);
-  color: #f0e2c6;
+  background-color: rgba(200, 160, 90, 0.12);
+  border-color: rgba(200, 160, 90, 0.52);
+  color: #f4e7cd;
 }
 
-/* 章节小标题抬头 */
 .crpg-kicker {
   font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.16em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--ink-muted);
 }
 
-/* 古典分割细线 */
-.crpg-divider {
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(197, 159, 96, 0.28) 50%,
-    transparent 100%
-  );
-}
-
-/* 滚动条精修 */
+/* 滚动条 */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.2);
+  background: rgba(0, 0, 0, 0.25);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(197, 159, 96, 0.22);
-  border-radius: 1px;
+  background: rgba(200, 160, 90, 0.25);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(197, 159, 96, 0.5);
+  background: rgba(200, 160, 90, 0.55);
 }
 
 @keyframes dice-pop {
@@ -217,5 +187,5 @@
 }
 
 .animate-dice-pop {
-  animation: dice-pop 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: dice-pop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
 }

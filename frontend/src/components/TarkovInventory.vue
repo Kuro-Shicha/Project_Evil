@@ -280,10 +280,10 @@ function formatMods(mods: Record<string, number>): string {
         </div>
       </div>
 
-      <!-- 器物详单铭牌（悬停或点选物品时即时呈现，告别原生 title 盲看） -->
+      <!-- 物品详情面板（悬停或点击即时预览） -->
       <div
         v-if="props.showInspector"
-        class="crpg-inset flex min-h-[120px] w-full flex-1 flex-col justify-between p-3"
+        class="crpg-inset flex min-h-[110px] w-full flex-col justify-between p-2.5 xl:h-[180px] xl:w-[164px] xl:shrink-0"
       >
         <template v-if="inspectedItem">
           <div class="space-y-1.5">
