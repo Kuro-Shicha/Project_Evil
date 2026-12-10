@@ -97,19 +97,19 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="space-y-4 rounded-2xl border border-stone-800 bg-stone-950/80 p-5">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-stone-800 pb-3">
-      <div class="flex items-center gap-2">
-        <FileText class="h-4 w-4 text-amber-400" />
-        <h3 class="font-serif-rpg text-base font-bold text-amber-100">
+  <section class="crpg-panel space-y-4 p-6">
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#e0ceb1]/12 pb-3.5">
+      <div class="flex items-center gap-2.5">
+        <FileText class="h-4 w-4 text-[#c59f60]" />
+        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
           DM 叙事提示词
         </h3>
         <span
-          class="rounded-md border px-2 py-0.5 text-[11px]"
+          class="border px-2 py-0.5 text-[10.5px]"
           :class="
             isCustom
-              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
-              : 'border-stone-700 bg-stone-900 text-stone-400'
+              ? 'border-[#c59f60]/50 bg-[#261e13] text-[#e5c78e]'
+              : 'border-[#e0ceb1]/14 bg-[#12100d] text-[#8a7f71]'
           "
         >
           {{ isCustom ? '自定义生效中' : '系统默认' }}
@@ -117,12 +117,12 @@ onMounted(() => {
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] text-stone-500">文风参考：</span>
+        <span class="text-[11px] text-[#7c7265]">文风参考：</span>
         <button
           v-for="p in stylePresets"
           :key="p.label"
           type="button"
-          class="rounded-md border border-stone-700 bg-stone-900 px-2.5 py-1 text-[11px] text-stone-300 hover:border-amber-500/50 hover:text-amber-200"
+          class="crpg-btn-ghost px-2.5 py-1 text-[11px]"
           @click="promptText = p.content"
         >
           {{ p.label }}
@@ -130,7 +130,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <p class="text-xs text-stone-400">
+    <p class="text-xs leading-relaxed text-[#9a8f80]">
       此处仅控制 DM 输出剧情的语气、字数与文风。底层规则路由、掷骰判定与数值边界由系统锁定，不会被此处修改影响。
     </p>
 
@@ -139,24 +139,24 @@ onMounted(() => {
       :disabled="loading"
       rows="12"
       placeholder="输入 DM 叙事提示词..."
-      class="w-full rounded-xl border border-stone-700 bg-[#0b0a0d] p-3.5 font-mono text-xs leading-6 text-stone-200 outline-none focus:border-amber-500"
+      class="crpg-input font-mono-rpg w-full p-4 text-xs leading-6"
     />
 
     <div
       v-if="errorMsg"
-      class="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200"
+      class="border border-[#c2414b]/50 bg-[#261215] px-3 py-2 text-xs text-[#f3b6bc]"
     >
       {{ errorMsg }}
     </div>
     <div
       v-if="statusMsg"
-      class="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200"
+      class="border border-[#4e8f6d]/50 bg-[#14241c] px-3 py-2 text-xs text-[#a3dec0]"
     >
       {{ statusMsg }}
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-stone-800 pt-3">
-      <span class="font-mono text-xs text-stone-500">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[#e0ceb1]/12 pt-3.5">
+      <span class="font-mono-rpg text-xs text-[#7c7265]">
         当前字数：{{ promptText.trim().length }} / 4000
       </span>
 
@@ -164,7 +164,7 @@ onMounted(() => {
         <button
           type="button"
           :disabled="saving || loading"
-          class="inline-flex items-center gap-1.5 rounded-xl border border-stone-700 bg-stone-900 px-4 py-2 text-xs text-stone-300 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-40"
+          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-4 py-2 text-xs disabled:opacity-40"
           @click="handleReset"
         >
           <RotateCcw class="h-3.5 w-3.5" />
@@ -173,7 +173,7 @@ onMounted(() => {
         <button
           type="button"
           :disabled="saving || loading || promptText.trim().length < 10"
-          class="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:from-amber-500 hover:to-amber-400 disabled:opacity-40"
+          class="crpg-btn-brass inline-flex items-center gap-1.5 px-6 py-2 text-xs disabled:opacity-40"
           @click="handleSave"
         >
           <Save class="h-3.5 w-3.5" />

@@ -127,24 +127,24 @@ async function handleDelete(profile: CharacterProfile) {
 </script>
 
 <template>
-  <div class="grid gap-4 lg:grid-cols-[1fr_1.15fr]">
-    <!-- 左侧：已有人物卡列表 -->
-    <div class="space-y-3 rounded-2xl border border-stone-800 bg-stone-950/80 p-4">
-      <div class="flex items-center justify-between">
-        <h3 class="font-serif-rpg text-base font-bold text-amber-100">
+  <div class="grid gap-5 lg:grid-cols-[1fr_1.18fr]">
+    <!-- 左栏：人物档案名册 -->
+    <div class="crpg-panel space-y-3.5 p-5">
+      <div class="flex items-center justify-between border-b border-[#e0ceb1]/12 pb-3">
+        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
           人物卡库 ({{ store.characters.length }})
         </h3>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/25"
+          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
           @click="resetForm"
         >
-          <Plus class="h-3.5 w-3.5" />
+          <Plus class="h-3.5 w-3.5 text-[#c59f60]" />
           新建人物卡
         </button>
       </div>
 
-      <div v-if="store.characters.length === 0" class="py-8 text-center text-xs text-stone-500">
+      <div v-if="store.characters.length === 0" class="py-10 text-center text-xs text-[#7c7265]">
         还没有人物卡，在右侧创建你的第一位冒险者吧。
       </div>
 
@@ -152,23 +152,23 @@ async function handleDelete(profile: CharacterProfile) {
         <div
           v-for="ch in store.characters"
           :key="ch.profile_id"
-          class="rounded-xl border p-3 transition"
+          class="border p-3.5 transition"
           :class="
             editingId === ch.profile_id
-              ? 'border-amber-500/70 bg-amber-500/10'
-              : 'border-stone-800 bg-stone-900/60 hover:border-stone-700'
+              ? 'border-[#c59f60]/75 bg-[#221b12]'
+              : 'border-[#e0ceb1]/10 bg-[#110f0d] hover:border-[#e0ceb1]/22'
           "
         >
           <div class="flex items-start justify-between gap-2">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2.5">
               <div
-                class="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300"
+                class="flex h-9 w-9 items-center justify-center border border-[#c59f60]/40 bg-[#1c1710] text-[#e5c78e]"
               >
                 <User class="h-4 w-4" />
               </div>
               <div>
-                <div class="font-serif-rpg text-sm font-bold text-stone-100">{{ ch.name }}</div>
-                <div class="font-mono text-[11px] text-stone-400">
+                <div class="font-serif-rpg text-sm font-bold text-[#f2e7d3]">{{ ch.name }}</div>
+                <div class="font-mono-rpg text-[11px] text-[#9a8f80]">
                   HP {{ ch.max_hp }} · MP {{ ch.max_mp }}
                 </div>
               </div>
@@ -178,7 +178,7 @@ async function handleDelete(profile: CharacterProfile) {
               <button
                 type="button"
                 title="编辑"
-                class="rounded-lg border border-stone-700 p-1.5 text-stone-300 hover:border-amber-500/50 hover:text-amber-200"
+                class="crpg-btn-ghost p-1.5"
                 @click="startEdit(ch)"
               >
                 <Pencil class="h-3.5 w-3.5" />
@@ -186,7 +186,7 @@ async function handleDelete(profile: CharacterProfile) {
               <button
                 type="button"
                 title="删除"
-                class="rounded-lg border border-stone-700 p-1.5 text-stone-400 hover:border-rose-500/50 hover:text-rose-300"
+                class="crpg-btn-ghost p-1.5 hover:border-[#c2414b]/60 hover:text-[#f3b6bc]"
                 @click="handleDelete(ch)"
               >
                 <Trash2 class="h-3.5 w-3.5" />
@@ -194,137 +194,150 @@ async function handleDelete(profile: CharacterProfile) {
             </div>
           </div>
 
-          <p v-if="ch.bio" class="mt-2 text-xs text-stone-400">{{ ch.bio }}</p>
+          <p v-if="ch.bio" class="mt-2 text-xs leading-relaxed text-[#9a8f80]">{{ ch.bio }}</p>
 
-          <div class="mt-2.5 grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+          <div class="font-mono-rpg mt-3 grid grid-cols-3 gap-1.5 text-[11px]">
             <span
               v-for="key in attrKeys"
               :key="key"
-              class="rounded-md bg-stone-950/80 px-2 py-1 text-stone-300"
+              class="border border-[#e0ceb1]/10 bg-[#0b0a08] px-2 py-1 text-[#bfb4a4]"
             >
-              {{ ATTR_LABELS[key] }} <strong class="text-amber-200">{{ ch.attributes[key] }}</strong>
+              {{ ATTR_LABELS[key] }} <strong class="text-[#e5c78e]">{{ ch.attributes[key] }}</strong>
             </span>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 右侧：新建 / 编辑人物卡表单 -->
-    <div class="space-y-4 rounded-2xl border border-stone-800 bg-stone-950/80 p-4">
-      <div class="flex items-center justify-between border-b border-stone-800 pb-2.5">
-        <h3 class="font-serif-rpg text-base font-bold text-stone-100">
+    <!-- 右栏：新建 / 修订角色表单 -->
+    <div class="crpg-panel space-y-4 p-5">
+      <div class="flex items-center justify-between border-b border-[#e0ceb1]/12 pb-3">
+        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
           {{ editingId ? '编辑人物卡' : '创建新人物卡' }}
         </h3>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1 text-xs text-stone-300 hover:border-amber-500/50 hover:text-amber-200"
+          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
           @click="randomize"
         >
-          <Dices class="h-3.5 w-3.5" />
+          <Dices class="h-3.5 w-3.5 text-[#c59f60]" />
           随机分配 60 点
         </button>
       </div>
 
       <div class="grid gap-3 sm:grid-cols-2">
-        <label class="space-y-1">
-          <span class="text-xs text-stone-400">角色姓名 *</span>
+        <label class="space-y-1.5">
+          <span class="text-xs text-[#9a8f80]">角色姓名 *</span>
           <input
             v-model="formName"
             type="text"
             maxlength="24"
             placeholder="例如：黑鸦·林恩"
-            class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 text-sm text-stone-100 outline-none focus:border-amber-500"
+            class="crpg-input w-full px-3 py-2 text-sm"
           />
         </label>
-        <div class="flex flex-col justify-end rounded-xl border border-stone-800 bg-stone-900/60 px-3 py-2 font-mono text-xs">
-          <div class="text-stone-400">
+
+        <div class="crpg-inset flex flex-col justify-center px-3.5 py-2 font-mono-rpg text-xs">
+          <div class="text-[#9a8f80]">
             剩余自由点数：
-            <strong :class="remainingPoints === 0 ? 'text-emerald-400' : 'text-amber-300'">
+            <strong :class="remainingPoints === 0 ? 'text-[#76c89f]' : 'text-[#e5c78e]'">
               {{ remainingPoints }} / 60
             </strong>
           </div>
-          <div class="mt-0.5 text-stone-500">
-            初始 HP <strong class="text-rose-300">{{ previewHp }}</strong> · MP
-            <strong class="text-sky-300">{{ previewMp }}</strong>
+          <div class="mt-1 text-[11px] text-[#7c7265]">
+            初始 HP <strong class="text-[#e69ca2]">{{ previewHp }}</strong> · MP
+            <strong class="text-[#9ec7ec]">{{ previewMp }}</strong>
           </div>
         </div>
       </div>
 
-      <label class="block space-y-1">
-        <span class="text-xs text-stone-400">角色简介（选填）</span>
+      <label class="block space-y-1.5">
+        <span class="text-xs text-[#9a8f80]">角色简介（选填）</span>
         <input
           v-model="formBio"
           type="text"
           maxlength="200"
           placeholder="一句话描述角色出身或性格..."
-          class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 text-sm text-stone-100 outline-none focus:border-amber-500"
+          class="crpg-input w-full px-3 py-2 text-sm"
         />
       </label>
 
-      <div class="grid gap-2 sm:grid-cols-2">
+      <div class="grid gap-2.5 sm:grid-cols-2">
         <div
           v-for="key in attrKeys"
           :key="key"
-          class="flex items-center justify-between rounded-xl border border-stone-800 bg-stone-900/70 px-3 py-2"
+          class="crpg-inset flex flex-col justify-between p-3"
         >
-          <div>
-            <div class="text-xs font-medium text-stone-200">{{ ATTR_LABELS[key] }}</div>
-            <div class="font-mono text-[11px] text-stone-400">
-              30 + {{ allocation[key] }} =
-              <strong class="text-amber-200">{{ 30 + allocation[key] }}</strong>
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-serif-rpg text-xs font-bold text-[#e6dfd1]">
+                {{ ATTR_LABELS[key] }}
+              </div>
+              <div class="font-mono-rpg mt-0.5 text-[11px] text-[#857b6e]">
+                30 + {{ allocation[key] }} =
+                <strong class="text-[#e5c78e]">{{ 30 + allocation[key] }}</strong>
+              </div>
+            </div>
+
+            <div class="font-mono-rpg flex items-center gap-1 text-xs">
+              <button
+                type="button"
+                class="crpg-btn-ghost h-7 w-7 text-center"
+                @click="adjust(key, -5)"
+              >
+                -5
+              </button>
+              <button
+                type="button"
+                class="crpg-btn-ghost h-7 w-7 text-center"
+                @click="adjust(key, -1)"
+              >
+                -1
+              </button>
+              <button
+                type="button"
+                class="crpg-btn-ghost h-7 w-7 text-center"
+                @click="adjust(key, 1)"
+              >
+                +1
+              </button>
+              <button
+                type="button"
+                class="crpg-btn-ghost h-7 w-7 text-center"
+                @click="adjust(key, 5)"
+              >
+                +5
+              </button>
             </div>
           </div>
-          <div class="flex items-center gap-1 font-mono text-xs">
-            <button
-              type="button"
-              class="h-7 w-7 rounded-lg border border-stone-700 bg-stone-950 text-stone-300 hover:border-amber-500/50"
-              @click="adjust(key, -5)"
-            >
-              -5
-            </button>
-            <button
-              type="button"
-              class="h-7 w-7 rounded-lg border border-stone-700 bg-stone-950 text-stone-300 hover:border-amber-500/50"
-              @click="adjust(key, -1)"
-            >
-              -1
-            </button>
-            <button
-              type="button"
-              class="h-7 w-7 rounded-lg border border-stone-700 bg-stone-950 text-stone-300 hover:border-amber-500/50"
-              @click="adjust(key, 1)"
-            >
-              +1
-            </button>
-            <button
-              type="button"
-              class="h-7 w-7 rounded-lg border border-stone-700 bg-stone-950 text-stone-300 hover:border-amber-500/50"
-              @click="adjust(key, 5)"
-            >
-              +5
-            </button>
+
+          <div class="mt-2.5 h-1 w-full overflow-hidden bg-[#1a1714]">
+            <div
+              class="h-full bg-[#c59f60]/75 transition-all duration-200"
+              :style="{ width: `${Math.min(100, 30 + allocation[key])}%` }"
+            />
           </div>
         </div>
       </div>
 
       <div
         v-if="errorMsg"
-        class="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200"
+        class="border border-[#c2414b]/50 bg-[#261215] px-3 py-2 text-xs text-[#f3b6bc]"
       >
         {{ errorMsg }}
       </div>
       <div
         v-if="statusMsg"
-        class="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200"
+        class="border border-[#4e8f6d]/50 bg-[#14241c] px-3 py-2 text-xs text-[#a3dec0]"
       >
         {{ statusMsg }}
       </div>
 
-      <div class="flex justify-end gap-2">
+      <div class="flex justify-end gap-2 border-t border-[#e0ceb1]/12 pt-3">
         <button
           v-if="editingId"
           type="button"
-          class="rounded-xl border border-stone-700 px-4 py-2 text-xs text-stone-300 hover:bg-stone-800"
+          class="crpg-btn-ghost px-4 py-2 text-xs"
           @click="resetForm"
         >
           取消编辑
@@ -332,7 +345,7 @@ async function handleDelete(profile: CharacterProfile) {
         <button
           type="button"
           :disabled="saving || remainingPoints !== 0"
-          class="rounded-xl bg-gradient-to-r from-amber-600 to-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:from-amber-500 hover:to-amber-400 disabled:opacity-40"
+          class="crpg-btn-brass px-6 py-2 text-xs disabled:opacity-40"
           @click="handleSave"
         >
           {{ saving ? '保存中...' : editingId ? '保存修改' : '创建人物卡' }}

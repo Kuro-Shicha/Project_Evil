@@ -72,7 +72,7 @@ function startEdit(cfg: LLMConfigItem) {
   formName.value = cfg.name
   formBaseUrl.value = cfg.base_url
   formModel.value = cfg.model
-  formApiKey.value = '' // 留空表示保留原 Key
+  formApiKey.value = ''
   formTemperature.value = cfg.temperature
   errorMsg.value = null
   statusMsg.value = null
@@ -137,24 +137,24 @@ async function handleDelete(cfg: LLMConfigItem) {
 </script>
 
 <template>
-  <div class="grid gap-4 lg:grid-cols-[1fr_1.15fr]">
-    <!-- 左侧：已配置模型列表 + 一键切换 -->
-    <div class="space-y-3 rounded-2xl border border-stone-800 bg-stone-950/80 p-4">
-      <div class="flex items-center justify-between">
-        <h3 class="font-serif-rpg text-base font-bold text-amber-100">
+  <div class="grid gap-5 lg:grid-cols-[1fr_1.15fr]">
+    <!-- 左栏：已接入模型列表 -->
+    <div class="crpg-panel space-y-3.5 p-5">
+      <div class="flex items-center justify-between border-b border-[#e0ceb1]/12 pb-3">
+        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
           已配置 LLM ({{ store.llmConfigs.length }})
         </h3>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/25"
+          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
           @click="resetForm"
         >
-          <Plus class="h-3.5 w-3.5" />
+          <Plus class="h-3.5 w-3.5 text-[#c59f60]" />
           新增模型
         </button>
       </div>
 
-      <div v-if="store.llmConfigs.length === 0" class="py-8 text-center text-xs text-stone-500">
+      <div v-if="store.llmConfigs.length === 0" class="py-10 text-center text-xs text-[#7c7265]">
         尚未配置任何 LLM，请在右侧添加你的 OpenAI 兼容 API。
       </div>
 
@@ -162,41 +162,46 @@ async function handleDelete(cfg: LLMConfigItem) {
         <div
           v-for="cfg in store.llmConfigs"
           :key="cfg.config_id"
-          class="rounded-xl border p-3.5 transition"
+          class="border p-3.5 transition"
           :class="
             cfg.is_active
-              ? 'border-emerald-500/60 bg-emerald-500/10'
-              : 'border-stone-800 bg-stone-900/60 hover:border-stone-700'
+              ? 'border-[#4e8f6d]/65 bg-[#14221a]'
+              : editingId === cfg.config_id
+                ? 'border-[#c59f60]/70 bg-[#221b12]'
+                : 'border-[#e0ceb1]/10 bg-[#110f0d] hover:border-[#e0ceb1]/22'
           "
         >
           <div class="flex items-start justify-between gap-2">
-            <div>
-              <div class="flex items-center gap-2">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
                 <Cpu
-                  class="h-4 w-4"
-                  :class="cfg.is_active ? 'text-emerald-400' : 'text-stone-400'"
+                  class="h-4 w-4 shrink-0"
+                  :class="cfg.is_active ? 'text-[#76c89f]' : 'text-[#8a7f71]'"
                 />
-                <span class="text-sm font-bold text-stone-100">{{ cfg.name }}</span>
+                <span class="font-serif-rpg text-sm font-bold text-[#f2e7d3]">{{ cfg.name }}</span>
                 <span
                   v-if="cfg.is_active"
-                  class="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300"
+                  class="inline-flex items-center gap-1 border border-[#4e8f6d]/55 bg-[#1b3326] px-2 py-0.5 text-[10px] font-semibold text-[#a3dec0]"
                 >
                   <CheckCircle2 class="h-3 w-3" />
                   当前生效
                 </span>
               </div>
-              <div class="mt-1.5 space-y-0.5 font-mono text-[11px] text-stone-400">
-                <div>Model: <span class="text-amber-200">{{ cfg.model }}</span> · Temp: {{ cfg.temperature }}</div>
+              <div class="font-mono-rpg mt-2 space-y-0.5 text-[11px] text-[#9a8f80]">
+                <div>
+                  Model: <span class="text-[#e5c78e]">{{ cfg.model }}</span> · Temp:
+                  {{ cfg.temperature }}
+                </div>
                 <div class="truncate">URL: {{ cfg.base_url }}</div>
                 <div>Key: {{ cfg.api_key_masked || '未设置' }}</div>
               </div>
             </div>
 
-            <div class="flex items-center gap-1.5">
+            <div class="flex shrink-0 items-center gap-1.5">
               <button
                 v-if="!cfg.is_active"
                 type="button"
-                class="rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                class="border border-[#4e8f6d]/50 bg-[#16271e] px-2.5 py-1 text-xs font-medium text-[#a3dec0] transition hover:bg-[#1e3629]"
                 @click="handleActivate(cfg)"
               >
                 切换使用
@@ -204,7 +209,7 @@ async function handleDelete(cfg: LLMConfigItem) {
               <button
                 type="button"
                 title="编辑"
-                class="rounded-lg border border-stone-700 p-1.5 text-stone-300 hover:border-amber-500/50 hover:text-amber-200"
+                class="crpg-btn-ghost p-1.5"
                 @click="startEdit(cfg)"
               >
                 <Pencil class="h-3.5 w-3.5" />
@@ -212,7 +217,7 @@ async function handleDelete(cfg: LLMConfigItem) {
               <button
                 type="button"
                 title="删除"
-                class="rounded-lg border border-stone-700 p-1.5 text-stone-400 hover:border-rose-500/50 hover:text-rose-300"
+                class="crpg-btn-ghost p-1.5 hover:border-[#c2414b]/60 hover:text-[#f3b6bc]"
                 @click="handleDelete(cfg)"
               >
                 <Trash2 class="h-3.5 w-3.5" />
@@ -223,10 +228,10 @@ async function handleDelete(cfg: LLMConfigItem) {
       </div>
     </div>
 
-    <!-- 右侧：新增 / 编辑 LLM 表单 -->
-    <div class="space-y-4 rounded-2xl border border-stone-800 bg-stone-950/80 p-4">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-stone-800 pb-2.5">
-        <h3 class="font-serif-rpg text-base font-bold text-stone-100">
+    <!-- 右栏：接入 / 编辑模型表单 -->
+    <div class="crpg-panel space-y-4 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#e0ceb1]/12 pb-3">
+        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
           {{ editingId ? '编辑 LLM 配置' : '新增 LLM 配置' }}
         </h3>
         <div class="flex flex-wrap gap-1">
@@ -234,7 +239,7 @@ async function handleDelete(cfg: LLMConfigItem) {
             v-for="p in presets"
             :key="p.label"
             type="button"
-            class="rounded-md border border-stone-700 bg-stone-900 px-2 py-0.5 text-[11px] text-stone-300 hover:border-amber-500/50 hover:text-amber-200"
+            class="crpg-btn-ghost px-2 py-0.5 text-[11px]"
             @click="applyPreset(p)"
           >
             {{ p.label }}
@@ -244,84 +249,86 @@ async function handleDelete(cfg: LLMConfigItem) {
 
       <div class="space-y-3">
         <label class="block space-y-1">
-          <span class="text-xs text-stone-400">配置名称 *</span>
+          <span class="text-xs text-[#9a8f80]">配置名称 *</span>
           <input
             v-model="formName"
             type="text"
             placeholder="例如：DeepSeek V3 / 本地 Ollama"
-            class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 text-sm text-stone-100 outline-none focus:border-amber-500"
+            class="crpg-input w-full px-3 py-2 text-sm"
           />
         </label>
 
         <label class="block space-y-1">
-          <span class="text-xs text-stone-400">Base URL (OpenAI 兼容地址) *</span>
+          <span class="text-xs text-[#9a8f80]">Base URL (OpenAI 兼容地址) *</span>
           <input
             v-model="formBaseUrl"
             type="text"
             placeholder="https://api.deepseek.com/v1"
-            class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-mono text-xs text-stone-100 outline-none focus:border-amber-500"
+            class="crpg-input font-mono-rpg w-full px-3 py-2 text-xs"
           />
         </label>
 
-        <div class="grid gap-3 sm:grid-cols-[1fr_130px]">
+        <div class="grid gap-3 sm:grid-cols-[1fr_140px]">
           <label class="block space-y-1">
-            <span class="text-xs text-stone-400">模型名称 (Model) *</span>
+            <span class="text-xs text-[#9a8f80]">模型名称 (Model) *</span>
             <input
               v-model="formModel"
               type="text"
               placeholder="deepseek-chat / gpt-4o-mini"
-              class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-mono text-xs text-stone-100 outline-none focus:border-amber-500"
+              class="crpg-input font-mono-rpg w-full px-3 py-2 text-xs"
             />
           </label>
           <label class="block space-y-1">
-            <span class="text-xs text-stone-400">Temperature ({{ formTemperature }})</span>
+            <span class="font-mono-rpg text-xs text-[#9a8f80]">
+              Temperature ({{ formTemperature }})
+            </span>
             <input
               v-model.number="formTemperature"
               type="range"
               min="0"
               max="1.5"
               step="0.1"
-              class="mt-2.5 w-full accent-amber-500"
+              class="mt-2.5 w-full accent-[#c59f60]"
             />
           </label>
         </div>
 
         <label class="block space-y-1">
-          <span class="text-xs text-stone-400">
+          <span class="text-xs text-[#9a8f80]">
             API Key {{ editingId ? '（留空则保持原密钥不变）' : '*' }}
           </span>
           <input
             v-model="formApiKey"
             type="password"
             :placeholder="editingId ? '留空不修改' : 'sk-...'"
-            class="w-full rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-mono text-xs text-stone-100 outline-none focus:border-amber-500"
+            class="crpg-input font-mono-rpg w-full px-3 py-2 text-xs"
           />
         </label>
 
-        <label v-if="!editingId" class="flex items-center gap-2 text-xs text-stone-300">
-          <input v-model="formActivateNow" type="checkbox" class="accent-amber-500" />
+        <label v-if="!editingId" class="flex items-center gap-2 pt-1 text-xs text-[#cfc5b4]">
+          <input v-model="formActivateNow" type="checkbox" class="accent-[#c59f60]" />
           保存后立即切换为当前生效模型
         </label>
       </div>
 
       <div
         v-if="errorMsg"
-        class="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200"
+        class="border border-[#c2414b]/50 bg-[#261215] px-3 py-2 text-xs text-[#f3b6bc]"
       >
         {{ errorMsg }}
       </div>
       <div
         v-if="statusMsg"
-        class="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200"
+        class="border border-[#4e8f6d]/50 bg-[#14241c] px-3 py-2 text-xs text-[#a3dec0]"
       >
         {{ statusMsg }}
       </div>
 
-      <div class="flex justify-end gap-2">
+      <div class="flex justify-end gap-2 border-t border-[#e0ceb1]/12 pt-3">
         <button
           v-if="editingId"
           type="button"
-          class="rounded-xl border border-stone-700 px-4 py-2 text-xs text-stone-300 hover:bg-stone-800"
+          class="crpg-btn-ghost px-4 py-2 text-xs"
           @click="resetForm"
         >
           取消编辑
@@ -329,7 +336,7 @@ async function handleDelete(cfg: LLMConfigItem) {
         <button
           type="button"
           :disabled="saving"
-          class="rounded-xl bg-gradient-to-r from-amber-600 to-amber-500 px-5 py-2 text-xs font-bold text-stone-950 hover:from-amber-500 hover:to-amber-400 disabled:opacity-40"
+          class="crpg-btn-brass px-6 py-2 text-xs disabled:opacity-40"
           @click="handleSave"
         >
           {{ saving ? '保存中...' : editingId ? '保存修改' : '添加 LLM 配置' }}
