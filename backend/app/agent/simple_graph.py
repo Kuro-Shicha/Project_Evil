@@ -22,16 +22,24 @@ NODE_TYPE_LABEL = {
     "combat": "战斗节点",
 }
 
-PLANNER_PROMPT = """你是一个 TRPG 规则路由助手（DM 裁判）。
-请根据【当前节点类型、场景描述、相邻节点、存活敌人】和【玩家自由输入】，把玩家的创意行动映射到以下 5 种原子动作之一，并输出严格 JSON（不要加 markdown 代码块）：
+EVENT_TYPE_LABEL = {
+    "combat": "战斗事件",
+    "encounter": "遭遇事件",
+    "rest": "休整事件",
+}
 
-1. 移动场景：{"type": "move", "target": "目标node_id"}
-2. 战斗攻击（仅当前节点为 combat 且有存活敌人时）：
+PLANNER_PROMPT = """你是一个 TRPG 规则路由助手（DM 裁判）。
+请根据【当前节点、当前触发的随机事件(active_event)、是否已结束(event_resolved)、相邻节点、存活敌人】和【玩家自由输入】，把玩家的行动映射到以下 5 种原子动作之一，并输出严格 JSON（不要加 markdown 代码块）：
+
+规则说明：节点类型只影响随机事件生成概率，当前可执行什么动作完全取决于 current_node.active_event（事件类型：combat / encounter / rest）与 event_resolved 状态：
+1. 移动场景（仅当 event_resolved 为 true 时才能离开当前节点）：
+   {"type": "move", "target": "目标node_id"}
+2. 战斗攻击（仅当 active_event.event_type 为 "combat"、event_resolved 为 false 且有存活敌人时）：
    {"type": "attack", "target": "敌人entity_id", "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance"}
    （如挥剑砍选 strength，绕后偷袭选 dexterity，火球/法术选 intelligence，威慑选 will）
-3. 自由属性检定（玩家在事件/城镇/战斗中尝试任意非直接砍杀的创意行动，如爬树、烧藤蔓、撬锁、潜行、交涉、翻找线索等）：
+3. 自由属性检定（在未结束的 encounter / rest / combat 事件中尝试任意非直接砍杀的行动，如破解机关、撬锁、搜寻、交涉、潜行、试探等）：
    {"type": "attribute_check", "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance", "risk_level": "low|medium|high", "intent_summary": "一句话概括玩家行动"}
-4. 城镇休整（仅当前节点为 town 且玩家表示休息/治疗/恢复）：
+4. 休整恢复（仅当 active_event.event_type 为 "rest"、event_resolved 为 false 且玩家表示休息/治疗/恢复/整备时）：
    {"type": "rest"}
 5. 纯观察/发呆/闲聊（无需检定、不改变状态）：
    {"type": "wait"}
@@ -51,12 +59,12 @@ NARRATOR_PROMPT = """你是 TRPG 主持人，负责根据【真实执行结果�
 4. 交代完本回合的直接后果就干脆结束。
 """
 
-SUGGESTION_PROMPT = """根据【当前世界观、节点状态、是否允许移动(can_move)、相邻节点、存活敌人、背包物品与最近叙事】，给出 3 条不同思路的玩家参考行动。
+SUGGESTION_PROMPT = """根据【当前世界观、节点状态、当前随机事件(active_event)、是否允许移动(can_move)、相邻节点、存活敌人、背包物品与最近叙事】，给出 3 条不同思路的玩家参考行动。
 
 规则：
-1. can_move 为 false 时，3 条必须都针对解决当前事件或敌人，禁止建议离开当前节点。
-2. can_move 为 true 时，可包含 1 条当前场景交互 + 1~2 条前往相邻区域的行动。
-3. 每条 6~16 个字，口语、直接写具体动作（如“撬开铁箱”“绕到背后砍一刀”“去迷雾森林”），禁止“我试图谨慎地……”这类翻译腔。
+1. can_move 为 false 时，说明当前节点的随机事件尚未结束，3 条必须都针对解决当前随机事件（combat 针对战斗，rest 可休整或探索，encounter 针对化解当前遭遇），禁止建议离开当前节点。
+2. can_move 为 true 时，说明当前节点的随机事件已结束且不会重复触发，3 条应以“前往不同相邻节点”为主。
+3. 每条 6~16 个字，口语、直接写具体动作（如“撬开铁箱”“绕到背后砍一刀”“原地休整恢复”“前往迷雾森林”），禁止“我试图谨慎地……”这类翻译腔。
 4. 只输出严格 JSON 字符串数组，不要加 markdown 代码块。
 """
 
@@ -209,6 +217,12 @@ def _format_status_header(snapshot: dict) -> str:
     node = snapshot["current_node"]
     player = snapshot["player"]
     node_label = NODE_TYPE_LABEL.get(node["node_type"], node["node_type"])
+    evt = node.get("active_event")
+    evt_str = ""
+    if evt:
+        evt_label = EVENT_TYPE_LABEL.get(evt.get("event_type", ""), evt.get("event_type", ""))
+        evt_status = "已结束" if node.get("event_resolved") else "进行中"
+        evt_str = f" | 随机事件: {evt.get('title', '')}({evt_label}·{evt_status})"
     neighbors_str = " / ".join(
         f"{n['node_name']}({NODE_TYPE_LABEL.get(n['node_type'], n['node_type'])})"
         for n in snapshot["neighbors"]
@@ -224,7 +238,7 @@ def _format_status_header(snapshot: dict) -> str:
     return (
         f"【{node['node_name']} · {node_label}】"
         f" 玩家HP:{player['hp']}/{player['max_hp']} 额外骰:{player['extra_dice']}"
-        f"{enemy_str}\n"
+        f"{evt_str}{enemy_str}\n"
         f"相邻区域: {neighbors_str}"
     )
 
@@ -332,7 +346,8 @@ def narrate_node(state: GameState) -> dict:
         f"{base_narrator_prompt}\n\n"
         f"【当前世界观背景】({world_meta.get('genre', '暗黑奇幻')} · {world_meta.get('title', '')})\n"
         f"{world_meta.get('background_prompt', '')}\n"
-        f"【本局游戏目标】{world_meta.get('goal', '')}"
+        f"【本局游戏目标】{world_meta.get('goal', '')}\n"
+        f"【节点事件说明】若本回合 result 中包含 triggered_event，请顺带交代玩家抵达新节点后触发的该随机事件；若事件已结束(event_resolved=true)，可明确已扫清障碍可以离开。"
     )
     payload = {
         "user_input": state.get("user_input"),

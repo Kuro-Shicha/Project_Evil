@@ -105,12 +105,29 @@ class Entity(BaseModel):
                     effective_attrs[attr] = max(0, min(100, effective_attrs[attr] + mod))
         return Attributes(**effective_attrs)
 
-#地图节点
+# 地图节点
 class NodeType(Enum):
-    # 地图节点类型
+    # 地图节点类型（仅决定到达时不同随机事件的生成概率）
     COMBAT = "combat"
     EVENT = "event"
     TOWN = "town"
+
+
+class EventType(str, Enum):
+    # 节点到达时随机触发的事件类型
+    COMBAT = "combat"
+    ENCOUNTER = "encounter"
+    REST = "rest"
+
+
+class NodeEvent(BaseModel):
+    # 节点唯一触发的随机事件实例
+    event_id: str = Field(..., description="事件实例唯一标识")
+    event_type: EventType = Field(..., description="随机事件类型：combat / encounter / rest")
+    title: str = Field(..., description="随机事件标题")
+    description: str = Field(default="", description="随机事件情境描述")
+    resolved: bool = Field(default=False, description="事件是否已结束")
+
 
 class MapNode(BaseModel):
     # 地图节点
@@ -120,6 +137,7 @@ class MapNode(BaseModel):
     description: str = Field(default="", description="节点情境与开放式描述")
     difficulty: int = Field(..., description="节点难度修正")
     neighbor_nodes: list[str] = Field(default_factory=list, description="相邻节点列表")
-    enemy_ids: list[str] = Field(default_factory=list, description="战斗节点绑定的敌人ID列表")
+    enemy_ids: list[str] = Field(default_factory=list, description="节点绑定的敌人ID列表")
     visited: bool = Field(default=False, description="是否已访问")
-    event_resolved: bool = Field(default=False, description="该节点强制事件/战斗是否已结束")
+    event_resolved: bool = Field(default=False, description="该节点随机事件是否已结束")
+    active_event: NodeEvent | None = Field(default=None, description="当前节点触发的随机事件")

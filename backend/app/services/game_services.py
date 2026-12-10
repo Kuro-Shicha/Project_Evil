@@ -1,15 +1,18 @@
 from collections.abc import Callable
 import random
 from typing import Any
+import uuid
 
 from app.core.dice import CheckOutcome, roll_check
 from app.core.item_generator import generate_items_via_llm
 from app.core.models import (
     Attributes,
     Entity,
+    EventType,
     InventoryGrid,
     Item,
     MapNode,
+    NodeEvent,
     NodeType,
     PlacedItem,
     StatusEffect,
@@ -19,6 +22,44 @@ from app.database.store import GameStore
 
 
 VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+
+# 节点类型仅决定到达该节点时，不同随机事件类型的生成概率
+NODE_EVENT_WEIGHTS: dict[NodeType, dict[EventType, float]] = {
+    NodeType.TOWN: {
+        EventType.REST: 0.70,
+        EventType.ENCOUNTER: 0.25,
+        EventType.COMBAT: 0.05,
+    },
+    NodeType.EVENT: {
+        EventType.ENCOUNTER: 0.65,
+        EventType.COMBAT: 0.25,
+        EventType.REST: 0.10,
+    },
+    NodeType.COMBAT: {
+        EventType.COMBAT: 0.75,
+        EventType.ENCOUNTER: 0.20,
+        EventType.REST: 0.05,
+    },
+}
+
+RANDOM_EVENT_TEMPLATES: dict[EventType, list[tuple[str, str]]] = {
+    EventType.REST: [
+        ("安全休整", "周围暂时没有迫近的威胁，有一处可供喘息的落脚点，你可以休整恢复状态，或顺手搜寻附近。"),
+        ("路边补给", "角落里留着前人遗落的补给与余温尚存的火堆，适合整备恢复后再出发。"),
+        ("短暂安宁", "这里风平浪静，你可以趁机包扎伤口、恢复状态，准备接下来的行程。"),
+    ],
+    EventType.ENCOUNTER: [
+        ("异常机关", "前方的通道藏着一道不起眼的机关装置，必须想办法破解或绕开才能继续前进。"),
+        ("上锁旧箱", "一只上锁的旧箱子半埋在角落里，缝隙中透出异样微光，需要谨慎处置。"),
+        ("可疑行者", "一名行踪可疑的陌生人挡在路中央打量着你，必须通过交涉、威慑或试探来化解局面。"),
+        ("突发异变", "周围突然出现难以忽视的异常状况封锁了去路，你必须采取行动应对眼前困境。"),
+    ],
+    EventType.COMBAT: [
+        ("突袭遭遇战", "阴影中窜出充满敌意的目标封住了退路，必须将其击败才能安全离开！"),
+        ("迎面截击", "敌对目标已经锁定了你的位置并摆出进攻架势，战斗一触即发！"),
+        ("危险伏击", "一阵急促的动静后，潜伏在此处的敌人亮出武器扑了过来！"),
+    ],
+}
 
 # 不同风险等级在自由检定失败时的确定性代价
 RISK_HP_PENALTY = {
@@ -69,14 +110,19 @@ class GameService:
         )
 
         self.store.reset()
+        start_node_copy: MapNode | None = None
         for node in tpl.nodes:
             is_start = node.node_id == tpl.start_node_id
-            # 城镇节点无需强制锁定；事件与战斗节点首次进入后必须解决才能离开
-            resolved = node.node_type == NodeType.TOWN
             node_copy = node.model_copy(
-                update={"visited": is_start, "event_resolved": resolved}
+                update={
+                    "visited": is_start,
+                    "event_resolved": False,
+                    "active_event": None,
+                }
             )
             self.store.save_node(node_copy)
+            if is_start:
+                start_node_copy = node_copy
         for enemy in tpl.enemies:
             self.store.save_entity(enemy)
         self.store.save_entity(player)
@@ -92,26 +138,113 @@ class GameService:
                 "goal": tpl.goal,
             },
         )
+        # 到达起点节点时同样随机触发且仅触发一次随机事件
+        if start_node_copy is not None:
+            self._trigger_node_event(start_node_copy, genre=tpl.genre)
         return self.get_snapshot()
 
     def init_demo_world(self) -> dict:
         return self.init_world(world_id="dark_forest")
 
+    def _spawn_random_enemy(self, node: MapNode, genre: str) -> Entity:
+        """当非战斗节点或无预设敌人的节点随机触发战斗事件时，生成一个匹配难度的敌人"""
+        is_cyber = "赛博" in genre
+        names = (
+            ["失控巡逻机", "义体劫匪", "黑市雇佣兵"]
+            if is_cyber
+            else ["游荡劫匪", "潜伏暗影兽", "腐化哨兵"]
+        )
+        name = random.choice(names)
+        diff = max(0, node.difficulty)
+        stat_val = max(30, min(68, 36 + diff * 2))
+        max_hp = max(45, 55 + diff * 3)
+        enemy = Entity(
+            entity_id=f"enemy_rand_{uuid.uuid4().hex[:6]}",
+            name=name,
+            is_player=False,
+            attributes=Attributes(
+                strength=stat_val,
+                dexterity=max(28, stat_val - 2),
+                intelligence=max(25, stat_val - 6),
+                fortune=30,
+                will=max(30, stat_val - 4),
+                tolerance=stat_val,
+            ),
+            hp=max_hp,
+            max_hp=max_hp,
+            mp=20,
+            max_mp=20,
+            is_alive=True,
+            extra_dice=[4] if diff < 10 else [4, 6],
+            status_effects=[],
+        )
+        self.store.save_entity(enemy)
+        return enemy
+
+    def _trigger_node_event(self, node: MapNode, genre: str = "暗黑奇幻") -> NodeEvent | None:
+        """
+        每到一个节点随机触发且仅触发一次随机事件：
+        - 节点类型（town / event / combat）仅决定各类事件的生成概率
+        - 若该节点已经触发过事件，则不再重复触发
+        """
+        if node.active_event is not None or node.event_resolved:
+            return None
+
+        weights_map = NODE_EVENT_WEIGHTS.get(node.node_type, NODE_EVENT_WEIGHTS[NodeType.EVENT])
+        event_types = list(weights_map.keys())
+        weights = list(weights_map.values())
+        chosen_type = random.choices(event_types, weights=weights, k=1)[0]
+
+        all_entities = {e.entity_id: e for e in self.store.list_entities()}
+        title, desc = random.choice(RANDOM_EVENT_TEMPLATES[chosen_type])
+
+        if chosen_type == EventType.COMBAT:
+            alive_preset = [
+                eid for eid in node.enemy_ids if eid in all_entities and all_entities[eid].is_alive
+            ]
+            if alive_preset:
+                node.enemy_ids = alive_preset
+                enemy_names = "、".join(all_entities[eid].name for eid in alive_preset)
+            else:
+                spawned = self._spawn_random_enemy(node, genre=genre)
+                node.enemy_ids = [spawned.entity_id]
+                enemy_names = spawned.name
+            desc = f"{desc}（遭遇敌人：{enemy_names}）"
+        else:
+            # 非战斗事件时清空节点上的敌人绑定，避免误判为战斗锁定
+            node.enemy_ids = []
+
+        evt = NodeEvent(
+            event_id=f"evt_{uuid.uuid4().hex[:8]}",
+            event_type=chosen_type,
+            title=title,
+            description=desc,
+            resolved=False,
+        )
+        node.active_event = evt
+        node.event_resolved = False
+        self.store.save_node(node)
+        return evt
+
     def _get_move_lock_reason(
         self, current_node: MapNode, all_entities: dict[str, Entity]
     ) -> str | None:
-        """检查当前节点是否因未完成事件或战斗而禁止移动"""
-        if current_node.node_type == NodeType.EVENT and not current_node.event_resolved:
-            return f"【{current_node.node_name}】的遭遇事件尚未解决，必须先应对当前事件才能离开"
-        if current_node.node_type == NodeType.COMBAT:
+        """检查当前节点的随机事件是否已结束，未结束前禁止离开该节点"""
+        if current_node.event_resolved:
+            return None
+        evt = current_node.active_event
+        if evt is None:
+            return None
+        if evt.event_type == EventType.COMBAT:
             alive_enemies = [
                 all_entities[eid].name
                 for eid in current_node.enemy_ids
                 if eid in all_entities and all_entities[eid].is_alive
             ]
             if alive_enemies:
-                return f"【{current_node.node_name}】的战斗尚未结束（存活敌人：{'、'.join(alive_enemies)}），击败前无法离开"
-        return None
+                return f"【{current_node.node_name}】的随机战斗事件尚未结束（存活敌人：{'、'.join(alive_enemies)}），击败前无法离开"
+            return None
+        return f"【{current_node.node_name}】的随机事件「{evt.title}」尚未结束，必须先处理完才能离开"
 
     def get_snapshot(self) -> dict:
         # 从数据库读取最新权威状态（F5 刷新恢复）
@@ -155,6 +288,7 @@ class GameService:
                 "neighbor_nodes": n.neighbor_nodes,
                 "visited": n.visited,
                 "event_resolved": n.event_resolved,
+                "active_event_type": n.active_event.event_type.value if n.active_event else None,
             }
             for n in all_nodes.values()
         ]
@@ -206,6 +340,11 @@ class GameService:
         new_version = world["version"] + 1
 
         self.store.save_node(target_node)
+
+        # 4. 到达节点时，按节点类型概率随机触发且仅触发一次随机事件
+        genre = (world.get("meta") or {}).get("genre", "暗黑奇幻")
+        triggered_event = self._trigger_node_event(target_node, genre=genre)
+
         self.store.save_world(
             version=new_version,
             action_count=new_action_count,
@@ -220,6 +359,7 @@ class GameService:
                 "to_type": target_node.node_type.value,
                 "is_first_visit": is_first_visit,
                 "action_count": new_action_count,
+                "triggered_event": triggered_event.model_dump(mode="json") if triggered_event else None,
             },
         )
 
@@ -270,11 +410,12 @@ class GameService:
             "version": new_version,
             "action_count": new_action_count,
             "current_node": target_node.model_dump(mode="json"),
+            "triggered_event": triggered_event.model_dump(mode="json") if triggered_event else None,
             "bonus_dice_event": bonus_dice_event,
         }
 
     def town_rest(self, player_id: str = "player_1") -> dict:
-        """城镇专属原子动作：休整回满血蓝并清除负面异常状态"""
+        """休整事件专属原子动作：回满血蓝、清除负面异常状态并结束当前节点的休整事件"""
         world = self.store.get_world()
         if world is None:
             raise RuntimeError("世界尚未初始化")
@@ -285,8 +426,12 @@ class GameService:
             raise ValueError("节点或玩家不存在")
         if not player.is_alive:
             raise ValueError(f"{player.name}已死亡，无法休整")
-        if current_node.node_type != NodeType.TOWN:
-            raise ValueError(f"当前位于【{current_node.node_name}】（{current_node.node_type.value}节点），只有在城镇节点才能休整")
+
+        evt = current_node.active_event
+        if current_node.event_resolved or evt is None:
+            raise ValueError(f"【{current_node.node_name}】的随机事件已经结束，无法重复休整，请前往其他区域")
+        if evt.event_type != EventType.REST:
+            raise ValueError(f"当前位于【{current_node.node_name}】，当前触发的是「{evt.title}」而非休整事件，无法休整")
 
         healed_hp = player.max_hp - player.hp
         healed_mp = player.max_mp - player.mp
@@ -295,6 +440,12 @@ class GameService:
         player.hp = player.max_hp
         player.mp = player.max_mp
         player.status_effects = []
+
+        # 休整完成后标记当前节点事件结束，解锁移动
+        evt.resolved = True
+        current_node.active_event = evt
+        current_node.event_resolved = True
+        self.store.save_node(current_node)
 
         new_version = world["version"] + 1
         self.store.save_entity(player)
@@ -337,9 +488,10 @@ class GameService:
         if not player.is_alive:
             raise ValueError(f"{player.name}已死亡，无法行动")
 
-        # 事件节点有且仅会强制触发一次事件，已结束后不可重复刷检定
-        if current_node.node_type == NodeType.EVENT and current_node.event_resolved:
-            raise ValueError(f"【{current_node.node_name}】的事件已经结束，不会重复触发，请前往其他区域")
+        # 每个节点有且仅触发一次随机事件，已结束后不可重复刷检定
+        evt = current_node.active_event
+        if current_node.event_resolved or evt is None:
+            raise ValueError(f"【{current_node.node_name}】的随机事件已经结束，不会重复触发，请前往其他区域")
 
         effective_attrs = player.get_effective_attributes()
         attr_value = getattr(effective_attrs, attr_name)
@@ -372,9 +524,11 @@ class GameService:
         if player.hp == 0:
             player.is_alive = False
 
-        # 在事件节点完成本次判定后，标记事件已结束，解锁移动；成功时由 LLM 动态生成道具并落库
+        # 在遭遇/休整事件中完成本次判定后，标记事件已结束并解锁移动；成功时由 LLM 动态生成道具并落库
         dropped_loot: list[dict] = []
-        if current_node.node_type == NodeType.EVENT and not current_node.event_resolved:
+        if evt.event_type in (EventType.ENCOUNTER, EventType.REST) and not current_node.event_resolved:
+            evt.resolved = True
+            current_node.active_event = evt
             current_node.event_resolved = True
             self.store.save_node(current_node)
             loot_count = 0
@@ -385,7 +539,7 @@ class GameService:
 
             if loot_count > 0:
                 context_desc = (
-                    f"玩家在【{current_node.node_name}】({current_node.description})中"
+                    f"玩家在【{current_node.node_name}】({evt.title}: {evt.description})中"
                     f"执行了「{intent_summary or attr_name + '检定'}」，结果：{outcome.value}"
                 )
                 new_items = self._generate_and_persist_loot(
@@ -443,9 +597,10 @@ class GameService:
         if attacker is None or defender is None or current_node is None:
             raise ValueError("攻击者、目标或当前节点不存在")
 
-        # 强校验：只能在战斗节点攻击当前节点里的敌人
-        if current_node.node_type != NodeType.COMBAT:
-            raise ValueError(f"当前位于【{current_node.node_name}】（非战斗节点），这里没有可攻击的敌人")
+        # 强校验：只能在当前节点触发了进行中的战斗事件时攻击该节点敌人
+        evt = current_node.active_event
+        if evt is None or evt.event_type != EventType.COMBAT or current_node.event_resolved:
+            raise ValueError(f"当前位于【{current_node.node_name}】，当前没有进行中的战斗事件")
         if defender.entity_id not in current_node.enemy_ids:
             raise ValueError(f"{defender.name}不在当前节点【{current_node.node_name}】中，无法攻击")
 
@@ -532,6 +687,8 @@ class GameService:
                 for eid in current_node.enemy_ids
             )
             if all_dead and not current_node.event_resolved:
+                if current_node.active_event is not None:
+                    current_node.active_event.resolved = True
                 current_node.event_resolved = True
                 self.store.save_node(current_node)
 
