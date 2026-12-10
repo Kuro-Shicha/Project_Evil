@@ -8,7 +8,12 @@ import TarkovInventory from './TarkovInventory.vue'
 const store = useGameStore()
 
 const pendingLoot = computed(() => store.snapshot?.player?.inventory?.pending_loot ?? [])
-const isOpen = computed(() => store.activeView === 'play' && pendingLoot.value.length > 0)
+const isOpen = computed(
+  () =>
+    store.activeView === 'play' &&
+    Boolean(store.snapshot?.player?.is_alive) &&
+    pendingLoot.value.length > 0,
+)
 
 const lootRotatedMap = reactive<Record<string, boolean>>({})
 

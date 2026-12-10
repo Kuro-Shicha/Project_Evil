@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { BookOpen, Feather, Loader2, RefreshCw, Send } from 'lucide-vue-next'
-import { nextTick, ref, watch } from 'vue'
+import { BookOpen, Feather, Loader2, RefreshCw, RotateCcw, Send, Skull } from 'lucide-vue-next'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import RollAndDiffPanel from './RollAndDiffPanel.vue'
+
+const emit = defineEmits<{
+  openSettlement: []
+}>()
 
 const store = useGameStore()
 const inputText = ref('')
 const scrollRef = ref<HTMLElement | null>(null)
+const isDead = computed(() => store.snapshot?.player?.is_alive === false)
 
 function scrollToBottom() {
   nextTick(() => {
@@ -112,9 +117,37 @@ function useHint(hint: string) {
       </div>
     </div>
 
-    <!-- 底部极乐迪斯科式编号行动选项 & 自由指令台 -->
+    <!-- 底部：角色阵亡时展示结算入口，存活时展示参考行动与输入框 -->
     <div class="shrink-0 border-t border-[#c59f60]/22 bg-[#0f0e0b] px-5 py-3.5 md:px-8">
-      <div class="mx-auto max-w-[68ch] space-y-3">
+      <div
+        v-if="isDead && !store.isStreaming"
+        class="mx-auto flex max-w-[68ch] flex-wrap items-center justify-between gap-3 border border-[#c2414b]/45 bg-[#211214] px-4 py-3"
+      >
+        <div class="flex items-center gap-2 text-xs text-[#f2b8be]">
+          <Skull class="h-4 w-4 text-[#e06c75]" />
+          <span>角色已阵亡，无法继续行动。</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="crpg-btn-ghost px-3.5 py-1.5 text-xs"
+            @click="emit('openSettlement')"
+          >
+            查看结算
+          </button>
+          <button
+            type="button"
+            :disabled="store.isLoading"
+            class="crpg-btn-brass inline-flex items-center gap-1.5 px-4 py-1.5 text-xs disabled:opacity-40"
+            @click="store.resetWorld()"
+          >
+            <RotateCcw class="h-3.5 w-3.5" />
+            重新开始
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="mx-auto max-w-[68ch] space-y-3">
         <!-- 编号式对话/行动构想列表 -->
         <div>
           <div class="mb-1.5 flex items-center justify-between">

@@ -1,16 +1,37 @@
 <script setup lang="ts">
 import { AlertTriangle, ArrowLeft, Compass, Cpu, RotateCcw } from 'lucide-vue-next'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import CharacterPanel from './components/CharacterPanel.vue'
 import LootModal from './components/LootModal.vue'
 import NarrativeFeed from './components/NarrativeFeed.vue'
 import PhaserStage from './components/PhaserStage.vue'
+import SettlementModal from './components/SettlementModal.vue'
 import HomeHub from './components/home/HomeHub.vue'
 import { useGameStore } from './stores/gameStore'
 
 const store = useGameStore()
 const worldMeta = computed(() => store.snapshot?.world_meta ?? null)
 const worldState = computed(() => store.snapshot?.world ?? null)
+const isPlayerDead = computed(() => store.snapshot?.player?.is_alive === false)
+const settlementDismissed = ref(false)
+
+const showSettlement = computed(
+  () =>
+    store.activeView === 'play' &&
+    isPlayerDead.value &&
+    !store.isStreaming &&
+    !settlementDismissed.value,
+)
+
+// 角色复活/重置或重新进入对局时重置弹窗关闭标记
+watch(
+  () => [isPlayerDead.value, store.activeView],
+  ([dead]) => {
+    if (!dead) {
+      settlementDismissed.value = false
+    }
+  },
+)
 
 onMounted(() => {
   store.bootstrap()
@@ -75,7 +96,7 @@ onMounted(() => {
           v-if="worldState"
           class="font-mono-rpg hidden items-center gap-2 border border-[#e0ceb1]/12 bg-[#0c0b09] px-2.5 py-1 text-[11px] text-[#9a8f80] md:inline-flex"
         >
-          <span>行动 #{{ worldState.action_count }}</span>
+          <span>探索 #{{ worldState.action_count }}</span>
           <span class="text-[#665d52]">·</span>
           <span>v{{ worldState.version }}</span>
         </div>
@@ -122,9 +143,16 @@ onMounted(() => {
       </div>
 
       <!-- 右翼：极乐迪斯科式全高沉浸叙事书卷 -->
-      <NarrativeFeed class="min-h-[540px] lg:min-h-0" />
+      <NarrativeFeed
+        class="min-h-[540px] lg:min-h-0"
+        @open-settlement="settlementDismissed = false"
+      />
     </div>
 
     <LootModal />
+    <SettlementModal
+      :open="showSettlement"
+      @close="settlementDismissed = true"
+    />
   </div>
 </template>

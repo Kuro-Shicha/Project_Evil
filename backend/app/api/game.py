@@ -79,10 +79,21 @@ def start_new_game(req: NewGameRequest):
 
 @router.post("/reset")
 def reset_game():
-    """在当前剧本下快速重置一局"""
+    """在当前剧本下快速重置一局（保留当前角色姓名与基础属性分配）"""
     cur_world = store.get_world() or {}
     world_id = (cur_world.get("meta") or {}).get("world_id", "dark_forest")
-    snapshot = service.init_world(world_id=world_id)
+    cur_player = store.get_entity("player_1")
+    player_name = cur_player.name if cur_player else "无名旅者"
+    allocation = None
+    if cur_player is not None:
+        raw_alloc = {k: max(0, v - 30) for k, v in cur_player.attributes.model_dump().items()}
+        if sum(raw_alloc.values()) == 60:
+            allocation = raw_alloc
+    snapshot = service.init_world(
+        world_id=world_id,
+        player_name=player_name,
+        allocation=allocation,
+    )
     return {"status": "reset", "snapshot": snapshot}
 
 
