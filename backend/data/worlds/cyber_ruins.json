@@ -14,7 +14,17 @@
       "difficulty": 0,
       "neighbor_nodes": ["cyber_2", "cyber_4"],
       "enemy_ids": [],
-      "visited": true
+      "visited": true,
+      "npcs": [
+        {
+          "npc_id": "npc_ripperdoc",
+          "name": "老陈（黑市义体医生）",
+          "role": "义体医生",
+          "description": "戴着多目镜片的老技师，对荒坂数据塔的安防弱点一清二楚。",
+          "dialogue_hint": "提醒骇客安保哨站有改造猎犬巡逻，走黑市数据巷与废弃中继站可先整备再冲击核心数据塔顶层。",
+          "is_alive": true
+        }
+      ]
     },
     {
       "node_id": "cyber_2",

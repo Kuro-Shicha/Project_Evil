@@ -4,6 +4,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+BASE_ATTR_VALUE = 30
+TOTAL_ALLOCATION_POINTS = 60
+MAX_PLAYER_SKILLS = 4
+
+
 class Attributes(BaseModel):
     # 角色属性
     strength: int= Field(ge=0, le=100)
@@ -17,12 +22,12 @@ class Attributes(BaseModel):
 
     @classmethod
     def from_player_allocation(cls, **allocation):
-        #初始化属性
-        base = {name: 30 for name in cls.model_fields}
+        # 初始化属性
+        base = {name: BASE_ATTR_VALUE for name in cls.model_fields}
         # 校验玩家分配的属性值
         total_points = sum(allocation.values())
-        if total_points != 60:
-            raise ValueError("分配的属性点总和必须为 60")
+        if total_points != TOTAL_ALLOCATION_POINTS:
+            raise ValueError(f"分配的属性点总和必须为 {TOTAL_ALLOCATION_POINTS}")
         for attr, value in allocation.items():
             if attr not in base:
                 raise ValueError(f"未知属性: {attr}")
@@ -34,6 +39,35 @@ class Attributes(BaseModel):
             base[attr] += value
 
         return cls(**base)
+
+    @classmethod
+    def preview_from_allocation(cls, allocation: dict[str, int]) -> dict:
+        """供前端建卡面板实时读取后端权威衍生数值（不要求点数已分满）"""
+        clean_alloc: dict[str, int] = {}
+        final_attrs: dict[str, int] = {}
+        for name in cls.model_fields:
+            val = max(0, min(100 - BASE_ATTR_VALUE, int(allocation.get(name, 0))))
+            clean_alloc[name] = val
+            final_attrs[name] = max(0, min(100, BASE_ATTR_VALUE + val))
+        attrs_obj = cls(**final_attrs)
+        max_hp, max_mp = calculate_derived_vitals(attrs_obj)
+        used_points = sum(clean_alloc.values())
+        return {
+            "base_attr": BASE_ATTR_VALUE,
+            "total_points": TOTAL_ALLOCATION_POINTS,
+            "used_points": used_points,
+            "remaining_points": TOTAL_ALLOCATION_POINTS - used_points,
+            "attributes": final_attrs,
+            "max_hp": max_hp,
+            "max_mp": max_mp,
+        }
+
+
+def calculate_derived_vitals(attrs: Attributes) -> tuple[int, int]:
+    """全项目唯一权威的生命值与魔力值上限计算公式"""
+    max_hp = 50 + attrs.tolerance * 2
+    max_mp = 50 + attrs.intelligence
+    return max_hp, max_mp
 
 # 异常状态
 class StatusEffect(BaseModel):
@@ -52,6 +86,50 @@ class Item(BaseModel):
     width: int = Field(default=1, ge=1, le=6, description="默认占宽（列数）")
     height: int = Field(default=1, ge=1, le=6, description="默认占高（行数）")
     modifiers: dict[str, int] = Field(default_factory=dict, description="携带时提供的属性加成")
+    item_type: Literal["gear", "consumable", "key"] = Field(
+        default="gear", description="道具类型：gear(装备) / consumable(消耗品) / key(钥匙)"
+    )
+    heal_hp: int = Field(default=0, ge=0, description="消耗品回复的生命值")
+    heal_mp: int = Field(default=0, ge=0, description="消耗品回复的魔力值")
+    key_tag: str | None = Field(default=None, description="钥匙标识（用于开启对应锁具）")
+
+
+class Skill(BaseModel):
+    """由 LLM 动态生成、经后端确定性钳位校验的角色技能（角色最多携带 4 个）"""
+
+    skill_id: str = Field(..., description="技能唯一标识")
+    name: str = Field(..., description="技能名称")
+    description: str = Field(default="", description="技能效果与风味描述")
+    attr_name: Literal[
+        "strength", "dexterity", "intelligence", "fortune", "will", "tolerance"
+    ] = Field(default="strength", description="技能判定依赖的属性")
+    mp_cost: int = Field(default=10, ge=6, le=30, description="施放消耗的魔力值")
+    target_type: Literal["enemy", "self"] = Field(
+        default="enemy", description="目标类型：enemy(敌方) / self(自身)"
+    )
+    effect_type: Literal["damage", "debuff_attack", "heal", "buff"] = Field(
+        default="debuff_attack",
+        description="技能类型：damage / debuff_attack / heal / buff",
+    )
+    damage_bonus: int = Field(default=0, ge=0, le=12, description="额外伤害加成")
+    heal_amount: int = Field(default=0, ge=0, le=35, description="基础生命回复量")
+    pierce_tolerance: bool = Field(default=False, description="是否穿透物理耐受（改受意志减免）")
+    status_name: str | None = Field(default=None, description="附加的状态效果名")
+    status_modifier: dict[str, int] = Field(
+        default_factory=dict, description="附加状态的属性修正字典"
+    )
+    status_duration: int = Field(default=2, ge=1, le=4, description="状态持续回合数")
+
+
+class NpcInfo(BaseModel):
+    """节点内的可交互 NPC"""
+
+    npc_id: str = Field(..., description="NPC 唯一标识")
+    name: str = Field(..., description="NPC 名称")
+    role: str = Field(default="旅人", description="身份/职业")
+    description: str = Field(default="", description="外貌与背景描述")
+    dialogue_hint: str = Field(default="", description="可供 DM 参考的情报或口吻提示")
+    is_alive: bool = Field(default=True, description="是否存活")
 
 
 class PlacedItem(BaseModel):
@@ -90,6 +168,12 @@ class Entity(BaseModel):
     is_alive: bool = True
     extra_dice: list[int] = Field(default_factory=list, description="额外骰子面数列表", max_length=5)
     status_effects: list[StatusEffect] = Field(default_factory=list, description="异常状态列表")
+    skills: list[Skill] = Field(
+        default_factory=list, description="角色已习得技能列表（最多 4 个）", max_length=MAX_PLAYER_SKILLS
+    )
+    pending_skills: list[Skill] = Field(
+        default_factory=list, description="技能栏满 4 个时待选择替换或放弃的新领悟技能"
+    )
     inventory: InventoryGrid = Field(default_factory=InventoryGrid, description="塔科夫式二维格子物品栏")
 
     def get_effective_attributes(self) -> Attributes:
@@ -144,3 +228,6 @@ class MapNode(BaseModel):
     layer: int = Field(default=0, description="分层地图所在层数（0 为起点，末层为终局）")
     is_boss_node: bool = Field(default=False, description="是否为终局首领节点")
     content_generated: bool = Field(default=True, description="节点名称与风貌是否已懒渲染生成")
+    npcs: list[NpcInfo] = Field(default_factory=list, description="当前节点可对话的 NPC 列表")
+    is_locked: bool = Field(default=False, description="节点入口是否上锁")
+    required_key: str | None = Field(default=None, description="解锁该节点所需的钥匙标识")

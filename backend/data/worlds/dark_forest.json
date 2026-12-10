@@ -14,7 +14,17 @@
       "difficulty": 0,
       "neighbor_nodes": ["node_2", "node_4"],
       "enemy_ids": [],
-      "visited": true
+      "visited": true,
+      "npcs": [
+        {
+          "npc_id": "npc_innkeeper",
+          "name": "老汤姆（酒馆老板）",
+          "role": "酒馆老板",
+          "description": "满手老茧的独眼退役佣兵，熟悉迷雾荒野的每一条岔路。",
+          "dialogue_hint": "提醒旅者北边阴暗山洞有哥布林埋伏，东边墓园通向古桥营地可以避战绕行，最终目标在哥布林祭坛。",
+          "is_alive": true
+        }
+      ]
     },
     {
       "node_id": "node_2",

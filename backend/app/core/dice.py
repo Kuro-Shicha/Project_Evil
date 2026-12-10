@@ -112,13 +112,11 @@ def roll_check(
     # 4. 最终点数（最低为 0）
     final_value = max(0, base_roll + difficulty - sum(extra_rolls) - combo_bonus)
 
-    # 5. 五档判定（注意优先级：原骰 99~100 强制大失败优先）
-    if base_roll >= 99:
+    # 5. 五档判定（1~5 大成功，96~100 强制大失败，对称 5% 极端概率，避免低属性大失败率失控）
+    if base_roll >= 96:
         outcome = CheckOutcome.CRITICAL_FAILURE
     elif base_roll <= 5 or final_value <= attr_value // 2:
         outcome = CheckOutcome.CRITICAL_SUCCESS
-    elif final_value >= attr_value * 2:
-        outcome = CheckOutcome.CRITICAL_FAILURE
     elif final_value < attr_value:
         outcome = CheckOutcome.SUCCESS
     elif final_value == attr_value:
