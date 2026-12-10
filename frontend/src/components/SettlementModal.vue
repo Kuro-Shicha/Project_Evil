@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Skull,
   Swords,
+  Trophy,
 } from 'lucide-vue-next'
 import { computed } from 'vue'
 import { useGameStore } from '../stores/gameStore'
@@ -28,6 +29,7 @@ const worldMeta = computed(() => store.snapshot?.world_meta ?? null)
 const worldState = computed(() => store.snapshot?.world ?? null)
 const currentNode = computed(() => store.snapshot?.current_node ?? null)
 const allNodes = computed(() => store.snapshot?.all_nodes ?? [])
+const isVictory = computed(() => store.snapshot?.game_status === 'victory')
 
 const attrKeys: AttrKey[] = [
   'strength',
@@ -89,21 +91,31 @@ function handleBackHome() {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-[2px]"
     >
       <div
-        class="crpg-panel-ornate max-h-[92vh] w-full max-w-2xl overflow-y-auto border-[#c2414b]/55 p-6 shadow-[0_24px_64px_-12px_rgba(0,0,0,0.95)]"
+        class="crpg-panel-ornate max-h-[92vh] w-full max-w-2xl overflow-y-auto p-6 shadow-[0_24px_64px_-12px_rgba(0,0,0,0.95)]"
+        :class="isVictory ? 'border-[#c59f60]/65' : 'border-[#c2414b]/55'"
       >
-        <!-- 阵亡抬头 -->
+        <!-- 终局抬头（通关胜利 / 角色阵亡） -->
         <div class="flex flex-col items-center border-b border-[#e0ceb1]/12 pb-5 text-center">
           <div
-            class="flex h-14 w-14 items-center justify-center border border-[#c2414b]/60 bg-[#261215] text-[#e87c85] shadow-inner"
+            class="flex h-14 w-14 items-center justify-center border shadow-inner"
+            :class="
+              isVictory
+                ? 'border-[#c59f60]/70 bg-[#292012] text-[#f0d399]'
+                : 'border-[#c2414b]/60 bg-[#261215] text-[#e87c85]'
+            "
           >
-            <Skull class="h-7 w-7" />
+            <Trophy v-if="isVictory" class="h-7 w-7" />
+            <Skull v-else class="h-7 w-7" />
           </div>
-          <h2 class="font-serif-rpg mt-3.5 text-2xl font-bold tracking-[0.18em] text-[#f2c4c8]">
-            角色已阵亡
+          <h2
+            class="font-serif-rpg mt-3.5 text-2xl font-bold tracking-[0.18em]"
+            :class="isVictory ? 'text-[#f5dfb2]' : 'text-[#f2c4c8]'"
+          >
+            {{ isVictory ? '冒险通关胜利' : '角色已阵亡' }}
           </h2>
           <p class="mt-1.5 text-xs text-[#9a8f80]">
             <strong class="text-[#f0e5d1]">{{ player.name }}</strong>
-            倒在了
+            {{ isVictory ? '征服了' : '倒在了' }}
             <strong class="text-[#e5c78e]">{{ currentNode?.node_name ?? '未知区域' }}</strong>
             <span v-if="worldMeta?.title"> · 《{{ worldMeta.title }}》</span>
           </p>

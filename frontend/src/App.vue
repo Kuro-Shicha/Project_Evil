@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { AlertTriangle, ArrowLeft, Compass, Cpu, RotateCcw } from 'lucide-vue-next'
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Compass,
+  Cpu,
+  Dices,
+  Home,
+  RotateCcw,
+  Sparkles,
+  Swords,
+} from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import CharacterPanel from './components/CharacterPanel.vue'
 import LootModal from './components/LootModal.vue'
@@ -8,30 +18,48 @@ import PhaserStage from './components/PhaserStage.vue'
 import SettlementModal from './components/SettlementModal.vue'
 import HomeHub from './components/home/HomeHub.vue'
 import { useGameStore } from './stores/gameStore'
+import { NODE_TYPE_META, type NodeType } from './types/game'
 
 const store = useGameStore()
 const worldMeta = computed(() => store.snapshot?.world_meta ?? null)
 const worldState = computed(() => store.snapshot?.world ?? null)
-const isPlayerDead = computed(() => store.snapshot?.player?.is_alive === false)
+const currentNode = computed(() => store.snapshot?.current_node ?? null)
+const player = computed(() => store.snapshot?.player ?? null)
+const maxLayer = computed(() => {
+  const nodes = store.snapshot?.all_nodes ?? []
+  if (nodes.length === 0) return 0
+  return Math.max(...nodes.map((n) => n.layer ?? 0))
+})
+
+const isPlayerDead = computed(
+  () => store.snapshot?.player?.is_alive === false || store.snapshot?.game_status === 'defeat',
+)
+const isVictory = computed(() => store.snapshot?.game_status === 'victory')
+const isGameEnded = computed(() => isPlayerDead.value || isVictory.value)
 const settlementDismissed = ref(false)
 
 const showSettlement = computed(
   () =>
     store.activeView === 'play' &&
-    isPlayerDead.value &&
+    isGameEnded.value &&
     !store.isStreaming &&
     !settlementDismissed.value,
 )
 
-// 角色复活/重置或重新进入对局时重置弹窗关闭标记
 watch(
-  () => [isPlayerDead.value, store.activeView],
-  ([dead]) => {
-    if (!dead) {
+  () => [isGameEnded.value, store.activeView],
+  ([ended]) => {
+    if (!ended) {
       settlementDismissed.value = false
     }
   },
 )
+
+function nodeIcon(type: NodeType) {
+  if (type === 'town') return Home
+  if (type === 'combat') return Swords
+  return Sparkles
+}
 
 onMounted(() => {
   store.bootstrap()
@@ -39,10 +67,10 @@ onMounted(() => {
 </script>
 
 <template>
-  <!-- 后端断连全局警示横幅 -->
+  <!-- 全局断连警示条 -->
   <div
     v-if="store.connectionError"
-    class="mx-auto mt-2.5 flex max-w-[1640px] items-center justify-between border border-[#c2414b]/55 bg-[#241114] px-4 py-2 text-xs text-[#f3b6bc]"
+    class="flex items-center justify-between border-b border-[#c2414b]/60 bg-[#261114] px-4 py-2 text-xs text-[#f3b6bc]"
   >
     <span class="flex items-center gap-2">
       <AlertTriangle class="h-4 w-4 text-[#e06c75]" />
@@ -50,60 +78,97 @@ onMounted(() => {
     </span>
     <button
       type="button"
-      class="border border-[#c2414b]/60 bg-[#32171b] px-3 py-1 text-[11px] font-medium text-[#f8d0d4] transition hover:bg-[#461f25]"
+      class="border border-[#c2414b]/60 bg-[#36171b] px-3 py-0.5 text-[11px] font-medium text-[#f8d0d4] transition hover:bg-[#492026]"
       @click="store.bootstrap()"
     >
       重试连接
     </button>
   </div>
 
-  <!-- 主界面大厅 -->
+  <!-- 经典 RPG 主菜单大厅 -->
   <HomeHub v-if="store.activeView === 'home'" />
 
-  <!-- 左右对开 CRPG 桌面工作台：左侧 [地图舞台 + 角色/行囊坞]，右侧 [全高叙事长卷] -->
+  <!-- 全屏无留白游戏客户端 HUD（杀戮尖塔顶栏 + 左中舞台与暗黑地牢底坞 + 右侧极乐迪斯科全高对话栏） -->
   <div
     v-else
-    class="mx-auto flex min-h-screen max-w-[1680px] flex-col gap-2.5 p-2.5 md:p-3.5 lg:h-screen lg:overflow-hidden"
+    class="flex min-h-screen w-full flex-col bg-[#0a0908] lg:h-screen lg:overflow-hidden"
   >
-    <!-- 顶部古典眉栏 -->
+    <!-- 顶部《杀戮尖塔》式全局探索状态栏（边到边贴合，44px 高） -->
     <header
-      class="crpg-panel flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-2"
+      class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#c8a05a]/28 bg-[#0c0b09] px-3.5 py-1.5 shadow-[0_4px_16px_rgba(0,0,0,0.6)]"
     >
-      <div class="flex min-w-0 flex-wrap items-center gap-3">
-        <div class="flex items-center gap-2">
-          <span
-            class="border border-[#c59f60]/45 bg-[#c59f60]/12 px-2 py-0.5 text-[11px] font-semibold tracking-wider text-[#e5c78e]"
-          >
-            {{ worldMeta?.genre || '暗黑奇幻' }}
-          </span>
-          <h1 class="font-serif-rpg truncate text-[15px] font-bold tracking-[0.08em] text-[#f0e6d3]">
-            {{ worldMeta?.title || '未知世界' }}
-          </h1>
-        </div>
-
+      <!-- 左侧：剧本标题 + 当前节点坐标 -->
+      <div class="flex min-w-0 flex-wrap items-center gap-2.5">
         <span
-          v-if="worldMeta?.goal"
-          class="hidden max-w-[520px] items-center gap-1.5 truncate border-l border-[#e0ceb1]/15 pl-3 text-xs text-[#9a8f80] xl:inline-flex"
-          :title="worldMeta.goal"
+          class="border border-[#c8a05a]/45 bg-[#211a10] px-2 py-0.5 text-[10.5px] font-semibold text-[#ebcd91]"
         >
-          <Compass class="h-3.5 w-3.5 shrink-0 text-[#c59f60]/80" />
-          <span class="truncate">{{ worldMeta.goal }}</span>
+          {{ worldMeta?.genre || '暗黑奇幻' }}
         </span>
+        <h1 class="font-serif-rpg truncate text-sm font-bold tracking-wide text-[#f2e7d3]">
+          {{ worldMeta?.title || '未知世界' }}
+        </h1>
+
+        <template v-if="currentNode">
+          <span class="text-[#564e44]">|</span>
+          <span
+            class="inline-flex items-center gap-1 border px-1.5 py-0.5 text-[10.5px] font-medium"
+            :class="NODE_TYPE_META[currentNode.node_type].badgeClass"
+          >
+            <component :is="nodeIcon(currentNode.node_type)" class="h-3 w-3" />
+            {{ NODE_TYPE_META[currentNode.node_type].label }}
+          </span>
+          <span class="font-serif-rpg text-xs font-bold text-[#e6dfd1]">
+            {{ currentNode.node_name }}
+          </span>
+          <span
+            v-if="maxLayer > 0"
+            class="font-mono-rpg hidden text-[11px] text-[#988e7f] md:inline"
+          >
+            第 {{ (currentNode.layer ?? 0) + 1 }}/{{ maxLayer + 1 }} 层
+          </span>
+          <span
+            class="font-mono-rpg hidden border border-[#e2ceae]/12 bg-[#14120f] px-1.5 py-0.5 text-[10.5px] text-[#988e7f] sm:inline"
+          >
+            难度 +{{ currentNode.difficulty }}
+          </span>
+        </template>
       </div>
 
-      <div class="flex items-center gap-2">
+      <!-- 右侧：常驻额外骰池 + 探索进度 + 模型 + 菜单按钮 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- 顶部常驻额外骰池（类似杀戮尖塔遗物/药水槽） -->
         <div
-          v-if="worldState"
-          class="font-mono-rpg hidden items-center gap-2 border border-[#e0ceb1]/12 bg-[#0c0b09] px-2.5 py-1 text-[11px] text-[#9a8f80] md:inline-flex"
+          v-if="player"
+          class="hidden items-center gap-1.5 border border-[#e2ceae]/12 bg-[#13110e] px-2 py-0.5 xl:flex"
+          title="额外骰池（每探索 5 个新节点触发运气判定获得）"
         >
-          <span>探索 #{{ worldState.action_count }}</span>
-          <span class="text-[#665d52]">·</span>
-          <span>v{{ worldState.version }}</span>
+          <Dices class="h-3.5 w-3.5 text-[#c8a05a]" />
+          <div class="flex items-center gap-1">
+            <span
+              v-for="idx in 5"
+              :key="idx"
+              class="font-mono-rpg flex h-5 min-w-[24px] items-center justify-center border px-1 text-[10.5px]"
+              :class="
+                player.extra_dice[idx - 1]
+                  ? 'border-[#c8a05a]/70 bg-[#2a2113] font-bold text-[#f2e2be]'
+                  : 'border-dashed border-[#e2ceae]/14 bg-[#090807] text-[#554d43]'
+              "
+            >
+              {{ player.extra_dice[idx - 1] ? `d${player.extra_dice[idx - 1]}` : '·' }}
+            </span>
+          </div>
+          <span
+            v-if="worldState"
+            class="font-mono-rpg ml-1 flex items-center gap-1 border-l border-[#e2ceae]/12 pl-2 text-[10.5px] text-[#988e7f]"
+          >
+            <Compass class="h-3 w-3 text-[#c8a05a]/80" />
+            新节点 {{ worldState.action_count % 5 }}/5
+          </span>
         </div>
 
         <span
           v-if="store.activeLLM"
-          class="hidden items-center gap-1.5 border border-[#4e8f6d]/40 bg-[#16251d] px-2.5 py-1 text-[11px] text-[#9ad5b6] sm:inline-flex"
+          class="hidden items-center gap-1 border border-[#4e8f6d]/40 bg-[#14231b] px-2 py-1 text-[11px] text-[#98d8b7] md:inline-flex"
         >
           <Cpu class="h-3 w-3 text-[#67b88f]" />
           {{ store.activeLLM.name }}
@@ -113,7 +178,7 @@ onMounted(() => {
           type="button"
           :disabled="store.isStreaming || store.isLoading"
           title="重置当前对局"
-          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-2.5 py-1 text-xs disabled:opacity-40"
+          class="crpg-btn-ghost inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-40"
           @click="store.resetWorld()"
         >
           <RotateCcw class="h-3.5 w-3.5" />
@@ -123,28 +188,29 @@ onMounted(() => {
         <button
           type="button"
           :disabled="store.isStreaming"
-          class="crpg-btn-ghost inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium disabled:opacity-40"
+          class="crpg-btn-ghost inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-40"
           @click="store.backToHome()"
         >
           <ArrowLeft class="h-3.5 w-3.5" />
-          返回大厅
+          大厅
         </button>
       </div>
     </header>
 
-    <!-- 双主栏对开区域 -->
-    <div
-      class="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[minmax(420px,45%)_1fr] xl:grid-cols-[minmax(460px,43%)_1fr]"
-    >
-      <!-- 左翼：上方星图舞台 + 下方角色与行囊档案坞 -->
-      <div class="flex min-h-0 flex-col gap-3">
-        <PhaserStage />
-        <CharacterPanel class="min-h-0 flex-1" />
+    <!-- 主体游戏视口：左中 [全幅 Phaser 地图舞台 + 底部暗黑地牢角色/背包坞] | 右侧 [贴边极乐迪斯科全高对话栏] -->
+    <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <!-- 左中主游戏画布区 -->
+      <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+        <!-- 全幅 Phaser 交互地图与战斗舞台（自动占满上方全部空间！） -->
+        <PhaserStage class="min-h-[260px] flex-1" />
+
+        <!-- 底部《暗黑地牢》式常驻角色属性与塔科夫背包操作坞 -->
+        <CharacterPanel class="shrink-0 border-t border-[#c8a05a]/30" />
       </div>
 
-      <!-- 右翼：极乐迪斯科式全高沉浸叙事书卷 -->
+      <!-- 右侧贴边全高《极乐迪斯科》式对话与事件记录栏 -->
       <NarrativeFeed
-        class="min-h-[540px] lg:min-h-0"
+        class="min-h-[520px] w-full shrink-0 border-t border-[#c8a05a]/28 lg:min-h-0 lg:w-[410px] lg:border-l lg:border-t-0 xl:w-[460px] 2xl:w-[500px]"
         @open-settlement="settlementDismissed = false"
       />
     </div>

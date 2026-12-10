@@ -10,11 +10,14 @@ import {
   deleteLLMConfig,
   deleteWorldTemplate,
   discardLootItem,
+  discardPendingSkill,
   fetchCharacters,
+  fetchHistory,
   fetchLLMConfigs,
   fetchSnapshot,
   fetchSuggestions,
   fetchWorlds,
+  learnPendingSkill,
   moveInventoryItem,
   placeLootItem,
   resetGame,
@@ -82,8 +85,9 @@ export const useGameStore = defineStore('game', () => {
     isLoading.value = true
     connectionError.value = null
     try {
-      const [snap, worldList, charList, llmData] = await Promise.all([
+      const [snap, history, worldList, charList, llmData] = await Promise.all([
         fetchSnapshot(),
+        fetchHistory().catch(() => [] as FeedItem[]),
         fetchWorlds(),
         fetchCharacters(),
         fetchLLMConfigs(),
@@ -93,7 +97,9 @@ export const useGameStore = defineStore('game', () => {
       characters.value = charList
       llmConfigs.value = llmData.configs
 
-      if (feed.value.length === 0 && snap.current_node) {
+      if (history.length > 0) {
+        feed.value = history
+      } else if (feed.value.length === 0 && snap.current_node) {
         const evt = snap.current_node.active_event
         const introText = evt
           ? `${snap.current_node.description}\n\n【随机事件 · ${evt.title}】${evt.description}`
@@ -279,6 +285,23 @@ export const useGameStore = defineStore('game', () => {
     snapshot.value = await clearPendingLoot()
   }
 
+  async function learnSkill(skillId: string, replaceSkillId?: string | null) {
+    inventoryError.value = null
+    try {
+      snapshot.value = await learnPendingSkill({
+        skill_id: skillId,
+        replace_skill_id: replaceSkillId ?? null,
+      })
+    } catch (err) {
+      inventoryError.value = err instanceof Error ? err.message : '习得技能失败'
+    }
+  }
+
+  async function discardSkill(skillId: string) {
+    inventoryError.value = null
+    snapshot.value = await discardPendingSkill(skillId)
+  }
+
   // ---------- 冒险流转 ----------
 
   async function refreshSuggestions(recentNarrative = '') {
@@ -436,6 +459,13 @@ export const useGameStore = defineStore('game', () => {
         onDone() {
           const item = getDmItem()
           if (item) item.streaming = false
+          const isEnded =
+            snapshot.value?.game_status === 'victory' ||
+            snapshot.value?.game_status === 'defeat' ||
+            snapshot.value?.player?.is_alive === false
+          if (!isEnded) {
+            void refreshSuggestions(item?.text ?? '')
+          }
         },
         onError(message) {
           const item = getDmItem()
@@ -497,6 +527,8 @@ export const useGameStore = defineStore('game', () => {
     deleteItem,
     discardLoot,
     clearLoot,
+    learnSkill,
+    discardSkill,
     startAdventureWithProfile,
     continueAdventure,
     backToHome,

@@ -50,6 +50,35 @@ export interface Item {
   width: number
   height: number
   modifiers: Record<string, number>
+  item_type?: 'gear' | 'consumable' | 'key'
+  heal_hp?: number
+  heal_mp?: number
+  key_tag?: string | null
+}
+
+export interface Skill {
+  skill_id: string
+  name: string
+  description: string
+  attr_name: AttrKey
+  mp_cost: number
+  target_type: 'enemy' | 'self'
+  effect_type: 'damage' | 'debuff_attack' | 'heal' | 'buff'
+  damage_bonus: number
+  heal_amount: number
+  pierce_tolerance: boolean
+  status_name?: string | null
+  status_modifier: Record<string, number>
+  status_duration: number
+}
+
+export interface NpcInfo {
+  npc_id: string
+  name: string
+  role: string
+  description: string
+  dialogue_hint?: string
+  is_alive: boolean
 }
 
 export interface PlacedItem {
@@ -79,6 +108,8 @@ export interface Entity {
   is_alive: boolean
   extra_dice: number[]
   status_effects: StatusEffect[]
+  skills?: Skill[]
+  pending_skills?: Skill[]
   inventory?: InventoryGrid
 }
 
@@ -148,6 +179,7 @@ export interface CharacterProfile {
   attributes: Attributes
   max_hp: number
   max_mp: number
+  starter_skill?: Skill
 }
 
 export interface LLMConfigItem {
@@ -178,12 +210,14 @@ export interface NodeSummary {
 export interface GameSnapshot {
   world: WorldState
   world_meta?: WorldMeta
+  game_status?: 'playing' | 'victory' | 'defeat'
   current_node: MapNode | null
   can_move?: boolean
   move_lock_reason?: string | null
   neighbors: NeighborInfo[]
   all_nodes?: NodeSummary[]
   node_enemies: Entity[]
+  node_npcs?: NpcInfo[]
   player: Entity | null
 }
 

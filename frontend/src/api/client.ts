@@ -1,5 +1,6 @@
 import type {
   CharacterProfile,
+  FeedItem,
   GameSnapshot,
   LLMConfigItem,
   TurnResultPayload,
@@ -31,6 +32,12 @@ export async function fetchSnapshot(): Promise<GameSnapshot> {
   return parseJsonOrThrow(resp, '获取世界快照失败')
 }
 
+export async function fetchHistory(limit = 200): Promise<FeedItem[]> {
+  const resp = await fetch(`/api/game/history?limit=${limit}`)
+  const data = await parseJsonOrThrow(resp, '获取历史剧情失败')
+  return data.history ?? []
+}
+
 export async function resetGame(): Promise<{ status: string; snapshot: GameSnapshot }> {
   const resp = await fetch('/api/game/reset', { method: 'POST' })
   return parseJsonOrThrow(resp, '重置游戏失败')
@@ -51,6 +58,27 @@ export async function startNewGame(payload: {
 }
 
 // ==================== 人物卡 CRUD ====================
+
+export interface CharacterPreviewStats {
+  base_attr: number
+  total_points: number
+  used_points: number
+  remaining_points: number
+  attributes: Record<string, number>
+  max_hp: number
+  max_mp: number
+}
+
+export async function previewCharacterStats(
+  allocation: Record<string, number>,
+): Promise<CharacterPreviewStats> {
+  const resp = await fetch('/api/game/characters/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allocation }),
+  })
+  return parseJsonOrThrow(resp, '获取人物卡预览数值失败')
+}
 
 export async function fetchCharacters(): Promise<CharacterProfile[]> {
   const resp = await fetch('/api/game/characters')
@@ -280,6 +308,27 @@ export async function discardLootItem(itemId: string): Promise<GameSnapshot> {
 export async function clearPendingLoot(): Promise<GameSnapshot> {
   const resp = await fetch('/api/game/inventory/loot/clear', { method: 'POST' })
   const data = await parseJsonOrThrow(resp, '放弃战利品失败')
+  return data.snapshot
+}
+
+export async function learnPendingSkill(payload: {
+  skill_id: string
+  replace_skill_id?: string | null
+}): Promise<GameSnapshot> {
+  const resp = await fetch('/api/game/skills/learn', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await parseJsonOrThrow(resp, '习得技能失败')
+  return data.snapshot
+}
+
+export async function discardPendingSkill(skillId: string): Promise<GameSnapshot> {
+  const resp = await fetch(`/api/game/skills/pending/${encodeURIComponent(skillId)}`, {
+    method: 'DELETE',
+  })
+  const data = await parseJsonOrThrow(resp, '放弃技能失败')
   return data.snapshot
 }
 
