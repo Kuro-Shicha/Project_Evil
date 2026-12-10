@@ -4,7 +4,7 @@ import uuid
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.agent.simple_graph import service, store
+from app.agent.graph import service, store
 from app.core.models import Attributes, calculate_derived_vitals
 from app.core.world_loader import (
     delete_world_template,

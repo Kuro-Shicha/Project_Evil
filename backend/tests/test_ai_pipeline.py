@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.agent import simple_graph
+from app.agent import graph
 from app.api import chat as chat_api
 from app.database.store import GameStore
 from app.services.game_services import GameService
@@ -49,21 +49,21 @@ def test_plan_node_retries_invalid_json_and_falls_back_to_wait(tmp_path: Path):
     # 1. 首次输出非法 JSON，重试返回合法动作
     llm_ok = _FakeLLMRepair(["not valid json", '{"type": "rest"}'])
     with (
-        patch.object(simple_graph, "store", store),
-        patch.object(simple_graph, "service", svc),
-        patch.object(simple_graph, "_get_llm", return_value=llm_ok),
+        patch.object(graph, "store", store),
+        patch.object(graph, "service", svc),
+        patch.object(graph, "_get_llm", return_value=llm_ok),
     ):
-        out = simple_graph.plan_node({"user_input": "休息一下"})
+        out = graph.plan_node({"user_input": "休息一下"})
     assert out["action"] == {"type": "rest"}
 
     # 2. 两次均非法（或不支持的动作类型）时安全降级为 wait，绝不崩溃
     llm_bad = _FakeLLMRepair(["{bad", '{"type": "fly_to_moon"}'])
     with (
-        patch.object(simple_graph, "store", store),
-        patch.object(simple_graph, "service", svc),
-        patch.object(simple_graph, "_get_llm", return_value=llm_bad),
+        patch.object(graph, "store", store),
+        patch.object(graph, "service", svc),
+        patch.object(graph, "_get_llm", return_value=llm_bad),
     ):
-        out2 = simple_graph.plan_node({"user_input": "随便看看"})
+        out2 = graph.plan_node({"user_input": "随便看看"})
     assert out2["action"] == {"type": "wait"}
 
 
@@ -72,7 +72,7 @@ def test_compact_snapshot_omits_all_nodes(tmp_path: Path):
     snap = svc.get_snapshot()
     assert "all_nodes" in snap
 
-    compact = simple_graph._compact_snapshot_for_narrator(snap)
+    compact = graph._compact_snapshot_for_narrator(snap)
     assert "all_nodes" not in compact
     assert compact["current_node"]["node_id"] == "node_1"
     assert compact["player"]["name"] == "无名旅者"

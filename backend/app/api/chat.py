@@ -5,7 +5,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from app.agent.simple_graph import generate_action_suggestions, graph, service, store
+from app.agent.graph import generate_action_suggestions, graph, service, store
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])

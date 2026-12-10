@@ -85,7 +85,7 @@ Project_Evil/
 │   │   │   ├── combat_service.py    # 先攻、物理/法术攻击、反击与通关判定
 │   │   │   ├── event_service.py     # 随机事件、自由检定、休整与 NPC 对话
 │   │   │   └── inventory_service.py # 二维网格背包、战利品、道具使用与开锁
-│   │   ├── agent/simple_graph.py    # LangGraph 编排、记忆注入与容错规划
+│   │   ├── agent/graph.py    # LangGraph 编排、记忆注入与容错规划
 │   │   └── api/                     # game.py / chat.py / llm.py
 │   ├── data/worlds/                 # 世界观剧本 JSON
 │   └── tests/                       # pytest 单元测试与回归测试

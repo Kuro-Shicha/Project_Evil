@@ -3,7 +3,7 @@ import uuid
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.agent.simple_graph import NARRATOR_PROMPT, get_active_narrator_prompt, store
+from app.agent.graph import NARRATOR_PROMPT, get_active_narrator_prompt, store
 
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
