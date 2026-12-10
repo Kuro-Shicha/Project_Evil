@@ -1,8 +1,10 @@
 import type {
+  AgentTrace,
   CharacterProfile,
   FeedItem,
   GameSnapshot,
   LLMConfigItem,
+  RagHit,
   TurnResultPayload,
   WorldTemplateDetail,
   WorldTemplateSummary,
@@ -11,6 +13,7 @@ import type {
 export interface StreamActionCallbacks {
   onTurnResult: (payload: TurnResultPayload) => void
   onNarrativeDelta: (delta: string) => void
+  onAgentTrace?: (trace: AgentTrace) => void
   onSnapshot: (snapshot: GameSnapshot) => void
   onSuggestions?: (suggestions: string[]) => void
   onDone: (info: { status: string; version: number }) => void
@@ -36,6 +39,20 @@ export async function fetchHistory(limit = 200): Promise<FeedItem[]> {
   const resp = await fetch(`/api/game/history?limit=${limit}`)
   const data = await parseJsonOrThrow(resp, '获取历史剧情失败')
   return data.history ?? []
+}
+
+export async function fetchAgentTraces(limit = 30): Promise<AgentTrace[]> {
+  const resp = await fetch(`/api/game/traces?limit=${limit}`)
+  const data = await parseJsonOrThrow(resp, '获取 Agent 追踪记录失败')
+  return data.traces ?? []
+}
+
+export async function searchRagKnowledge(query: string, topK = 4): Promise<RagHit[]> {
+  const resp = await fetch(
+    `/api/game/rag/search?q=${encodeURIComponent(query)}&top_k=${topK}`,
+  )
+  const data = await parseJsonOrThrow(resp, 'RAG 检索失败')
+  return data.hits ?? []
 }
 
 export async function resetGame(): Promise<{ status: string; snapshot: GameSnapshot }> {
@@ -387,6 +404,8 @@ export async function streamAction(
         callbacks.onTurnResult(parsed as TurnResultPayload)
       } else if (eventName === 'narrative_delta') {
         callbacks.onNarrativeDelta(parsed.delta ?? '')
+      } else if (eventName === 'agent_trace') {
+        callbacks.onAgentTrace?.(parsed as AgentTrace)
       } else if (eventName === 'snapshot') {
         callbacks.onSnapshot(parsed as GameSnapshot)
       } else if (eventName === 'suggestions') {

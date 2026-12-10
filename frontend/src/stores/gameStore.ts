@@ -432,6 +432,8 @@ export const useGameStore = defineStore('game', () => {
           if (!item) return
           item.rolls = payload.rolls ?? []
           item.stateChanges = payload.state_changes ?? []
+          item.ragHits = payload.rag_hits ?? item.ragHits
+          item.fallbackReason = payload.fallback_reason ?? item.fallbackReason
           if (payload.result && typeof payload.result.error === 'string') {
             item.ruleError = payload.result.error
           }
@@ -449,6 +451,14 @@ export const useGameStore = defineStore('game', () => {
           const item = getDmItem()
           if (!item) return
           item.text += delta
+        },
+        onAgentTrace(trace) {
+          const item = getDmItem()
+          if (!item) return
+          item.agentTrace = trace
+          item.ragHits = trace.rag_hits ?? item.ragHits
+          item.fallbackReason = trace.fallback_reason ?? item.fallbackReason
+          item.pendingConfirmation = trace.pending_confirmation ?? null
         },
         onSnapshot(newSnap) {
           snapshot.value = newSnap

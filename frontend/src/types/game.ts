@@ -250,11 +250,56 @@ export interface StateChange {
   delta?: number
 }
 
+export interface RagHit {
+  doc_id: string
+  source_type: 'world_lore' | 'node_lore' | 'npc_profile' | 'history' | string
+  source_label: string
+  title: string
+  content: string
+  score: number
+}
+
+export interface AgentStepTrace {
+  step_index: number
+  action: Record<string, unknown>
+  ok: boolean
+  summary: string
+  duration_ms: number
+}
+
+export interface PendingConfirmation {
+  prompt: string
+  suggested_input: string
+}
+
+export interface AgentTrace {
+  trace_id: string
+  created_at?: string
+  user_input: string
+  status: 'ok' | 'rule_rejected' | 'degraded_fallback' | 'model_error' | string
+  fallback_used: boolean
+  fallback_reason?: string | null
+  retry_count: number
+  validation_errors?: string[]
+  step_count: number
+  max_steps: number
+  steps: AgentStepTrace[]
+  rag_hits: RagHit[]
+  pending_confirmation?: PendingConfirmation | null
+  timings_ms: Record<string, number>
+  total_ms: number
+  model_info?: { name?: string; model?: string; base_url?: string }
+}
+
 export interface TurnResultPayload {
   action: Record<string, unknown>
   rolls: RollDetail[]
   state_changes: StateChange[]
   result: Record<string, unknown> | null
+  rag_hits?: RagHit[]
+  status?: string
+  fallback_reason?: string | null
+  step_count?: number
 }
 
 export interface FeedItem {
@@ -264,6 +309,10 @@ export interface FeedItem {
   rolls?: RollDetail[]
   stateChanges?: StateChange[]
   ruleError?: string
+  fallbackReason?: string | null
+  ragHits?: RagHit[]
+  agentTrace?: AgentTrace
+  pendingConfirmation?: PendingConfirmation | null
   streaming?: boolean
   timestamp: string
 }

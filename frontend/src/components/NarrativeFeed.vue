@@ -143,8 +143,22 @@ function useHint(hint: string) {
             </p>
           </div>
 
-          <!-- DM 叙事正文 + 检定铭牌 + 状态结算 -->
+          <!-- DM 叙事正文 + 检定铭牌 + 状态结算 + 失败区分 + RAG/追踪抽屉 -->
           <div v-else class="space-y-1.5">
+            <!-- 明确区分“模型调用失败 / 规划降级”与“角色主动等待” -->
+            <div
+              v-if="item.fallbackReason === 'model_error'"
+              class="border border-[#c2414b]/55 bg-[#261114] px-2.5 py-1 text-[11px] text-[#f3b6bc]"
+            >
+              模型调用失败（未执行角色动作，非角色主动等待）
+            </div>
+            <div
+              v-else-if="item.fallbackReason === 'validation_fallback'"
+              class="border border-[#c8a05a]/50 bg-[#251d11] px-2.5 py-1 text-[11px] text-[#f2dba6]"
+            >
+              规划输出校验失败，已自动降级为安全等待（非角色主动选择）
+            </div>
+
             <RollAndDiffPanel
               :rolls="item.rolls"
               :state-changes="item.stateChanges"
@@ -160,6 +174,95 @@ function useHint(hint: string) {
                 class="ml-1 inline-block h-4 w-1.5 animate-pulse bg-[#c8a05a] align-middle"
               />
             </p>
+
+            <!-- 多步决策玩家确认点（高危续步暂停确认） -->
+            <div
+              v-if="item.pendingConfirmation && !item.streaming"
+              class="mt-1.5 border border-[#c8a05a]/55 bg-[#1e1810] p-2.5 text-xs text-[#f2e2be]"
+            >
+              <p class="leading-relaxed">{{ item.pendingConfirmation.prompt }}</p>
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="store.isStreaming || isEnded"
+                  class="crpg-btn-brass px-3 py-1 text-[11px] disabled:opacity-40"
+                  @click="
+                    () => {
+                      const nextCmd = item.pendingConfirmation?.suggested_input
+                      item.pendingConfirmation = null
+                      if (nextCmd) useHint(nextCmd)
+                    }
+                  "
+                >
+                  确认继续：{{ item.pendingConfirmation.suggested_input }}
+                </button>
+                <button
+                  type="button"
+                  class="crpg-btn-ghost px-2.5 py-1 text-[11px]"
+                  @click="item.pendingConfirmation = null"
+                >
+                  暂不继续
+                </button>
+              </div>
+            </div>
+
+            <!-- 可折叠 Agent 运行追踪 & RAG 召回来源面板 -->
+            <details
+              v-if="item.agentTrace && !item.streaming"
+              class="mt-1 border border-[#e2ceae]/12 bg-[#100e0c] px-2.5 py-1.5 text-[11px] text-[#988e7f]"
+            >
+              <summary class="cursor-pointer select-none text-[10.5px] text-[#8d8273] hover:text-[#d9cbb5]">
+                Agent 追踪 · {{ item.agentTrace.step_count }}/{{ item.agentTrace.max_steps }}步 ·
+                {{ item.agentTrace.total_ms }}ms
+                <span v-if="item.agentTrace.retry_count > 0" class="text-[#e7ca94]">
+                  · 重试 {{ item.agentTrace.retry_count }} 次
+                </span>
+                <span v-if="(item.agentTrace.rag_hits?.length ?? 0) > 0" class="text-[#8cbde6]">
+                  · RAG 召回 {{ item.agentTrace.rag_hits.length }} 条
+                </span>
+              </summary>
+
+              <div class="mt-2 space-y-2 border-t border-[#e2ceae]/10 pt-2 text-[10.5px]">
+                <div class="font-mono-rpg flex flex-wrap gap-x-3 gap-y-1 text-[#857b6e]">
+                  <span>状态: {{ item.agentTrace.status }}</span>
+                  <span>RAG: {{ item.agentTrace.timings_ms?.rag_ms ?? 0 }}ms</span>
+                  <span>规划: {{ item.agentTrace.timings_ms?.plan_ms ?? 0 }}ms</span>
+                  <span>执行: {{ item.agentTrace.timings_ms?.execute_ms ?? 0 }}ms</span>
+                  <span>叙事: {{ item.agentTrace.timings_ms?.narrate_ms ?? 0 }}ms</span>
+                </div>
+
+                <div v-if="item.agentTrace.steps?.length" class="space-y-1">
+                  <div class="font-medium text-[#b8aa95]">执行步骤：</div>
+                  <div
+                    v-for="st in item.agentTrace.steps"
+                    :key="st.step_index"
+                    class="flex items-center justify-between gap-2 bg-[#161411] px-2 py-1"
+                  >
+                    <span class="truncate text-[#d2c8b8]">
+                      #{{ st.step_index }} [{{ String(st.action?.type ?? '') }}] {{ st.summary }}
+                    </span>
+                    <span class="font-mono-rpg shrink-0 text-[10px] text-[#7c7265]">
+                      {{ st.duration_ms }}ms
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="item.agentTrace.rag_hits?.length" class="space-y-1">
+                  <div class="font-medium text-[#9ec7ec]">RAG 召回内容与来源：</div>
+                  <div
+                    v-for="hit in item.agentTrace.rag_hits"
+                    :key="hit.doc_id"
+                    class="border-l-2 border-[#4d82b3]/60 bg-[#121820] px-2 py-1"
+                  >
+                    <div class="flex items-center justify-between gap-2 text-[10px] text-[#8cbde6]">
+                      <span>{{ hit.source_label }}</span>
+                      <span class="font-mono-rpg">score {{ hit.score }}</span>
+                    </div>
+                    <p class="mt-0.5 line-clamp-2 text-[#c4ccd6]">{{ hit.content }}</p>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
         </article>
       </div>
