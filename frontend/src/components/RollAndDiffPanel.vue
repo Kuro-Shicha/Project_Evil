@@ -55,6 +55,7 @@ function formatValue(val: unknown): string {
       <div class="flex flex-wrap items-center gap-2 font-mono-rpg text-[11.5px]">
         <span class="font-serif-rpg inline-flex items-center gap-1.5 text-xs font-bold text-[#f0e5d1]">
           <Dices class="h-3.5 w-3.5 text-[#c59f60]" />
+          <span v-if="roll.actor_name" class="text-[#c59f60]">{{ roll.actor_name }} ·</span>
           {{ ATTR_LABELS[roll.attr_name] ?? roll.attr_name }}
         </span>
 

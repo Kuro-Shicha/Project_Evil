@@ -42,13 +42,13 @@ export class WorldScene extends Phaser.Scene {
   private logicalW = 800
   private logicalH = 260
   private dpr = 2
-  private onNodeClickCallback: ((nodeName: string) => void) | null = null
+  private onNodeClickCallback: ((nodeId: string, nodeName: string, visited: boolean) => void) | null = null
 
   constructor() {
     super({ key: 'WorldScene' })
   }
 
-  public setNodeClickHandler(cb: (nodeName: string) => void) {
+  public setNodeClickHandler(cb: (nodeId: string, nodeName: string, visited: boolean) => void) {
     this.onNodeClickCallback = cb
   }
 
@@ -219,28 +219,30 @@ export class WorldScene extends Phaser.Scene {
       }
     }
 
-    // 2. 超清精绘节点徽章 + 圆角文字标签胶囊
+    // 2. 超清精绘节点徽章 + 战争迷雾标签
     this.mapLayer.removeAll(true)
     for (const node of layoutNodes) {
       const isCurrent = curNode?.node_id === node.node_id
       const isReachable = neighborIds.has(node.node_id) && canMove
+      const isFogged = !node.visited && !isCurrent
+      const isBoss = Boolean(node.is_boss_node)
       const palette = NODE_PALETTE[node.node_type] ?? NODE_PALETTE.event
-      const visibleAlpha = node.visited || isCurrent || isReachable ? 1 : 0.45
+      const visibleAlpha = node.visited || isCurrent ? 1 : isReachable ? 0.9 : 0.34
 
       const container = this.add.container(node.x, node.y)
 
       // 可达提示柔光环
       if (isReachable) {
-        const glow = this.add.circle(0, 0, 22, 0xc59f60, 0.12)
-        glow.setStrokeStyle(1.2, 0xc59f60, 0.68)
+        const glow = this.add.circle(0, 0, isBoss ? 25 : 22, 0xc59f60, 0.14)
+        glow.setStrokeStyle(1.2, 0xc59f60, 0.72)
         container.add(glow)
       }
 
-      // 节点造型：事件用旋转菱形，城镇/战斗用双环圆徽章
-      const hitRadius = isCurrent ? 18 : 15
+      // 节点造型：事件用旋转菱形，城镇/战斗/终局用双环圆徽章
+      const hitRadius = isBoss ? 19 : isCurrent ? 18 : 15
       let hitTarget: Phaser.GameObjects.Shape
 
-      if (node.node_type === 'event') {
+      if (node.node_type === 'event' && !isBoss) {
         const size = isCurrent ? 25 : 21
         const diamond = this.add
           .rectangle(0, 0, size, size, 0x171411, 1)
@@ -251,18 +253,20 @@ export class WorldScene extends Phaser.Scene {
       } else {
         const outer = this.add
           .circle(0, 0, hitRadius, 0x171411, 1)
-          .setStrokeStyle(isCurrent ? 2.5 : 1.6, palette.hex, visibleAlpha)
+          .setStrokeStyle(isCurrent || isBoss ? 2.5 : 1.6, palette.hex, visibleAlpha)
         const inner = this.add
-          .circle(0, 0, hitRadius - 4, palette.hex, isCurrent ? 0.2 : 0.08)
+          .circle(0, 0, hitRadius - 4, palette.hex, isCurrent ? 0.22 : isFogged ? 0.05 : 0.12)
         container.add([outer, inner])
         hitTarget = outer
       }
 
+      // 战争迷雾：未访问节点显示 "?"（终局节点显示 "终"），访问后显示类型徽字
+      const glyphChar = isBoss ? '终' : isFogged ? '?' : palette.glyph
       const glyph = this.add
-        .text(0, 0, palette.glyph, {
-          fontSize: isCurrent ? '12px' : '11px',
+        .text(0, 0, glyphChar, {
+          fontSize: isCurrent || isBoss ? '12px' : '11px',
           fontStyle: 'bold',
-          color: palette.css,
+          color: isFogged && !isBoss ? '#bfb4a4' : palette.css,
           fontFamily: '"Noto Serif SC", "PingFang SC", "Microsoft YaHei", serif',
           resolution: this.textRes,
         })
@@ -270,12 +274,27 @@ export class WorldScene extends Phaser.Scene {
         .setAlpha(visibleAlpha)
       container.add(glyph)
 
-      // 节点名称铭牌
+      // 节点名称铭牌（未探索远端迷雾显示 ???，相邻可达迷雾显示占位区号）
+      const displayName =
+        node.visited || isCurrent
+          ? node.node_name
+          : isBoss
+            ? '终局区域'
+            : isReachable
+              ? node.node_name
+              : '???'
+
       const labelText = this.add
-        .text(0, 29, node.node_name, {
+        .text(0, 29, displayName, {
           fontSize: '11px',
           fontStyle: isCurrent ? 'bold' : 'normal',
-          color: isCurrent ? '#f3e5c8' : isReachable ? '#dfd6c7' : '#857b6e',
+          color: isCurrent
+            ? '#f3e5c8'
+            : isReachable
+              ? '#dfd6c7'
+              : node.visited
+                ? '#a89d8e'
+                : '#6e6559',
           fontFamily: '"Noto Serif SC", "PingFang SC", "Microsoft YaHei", serif',
           resolution: this.textRes,
         })
@@ -283,7 +302,7 @@ export class WorldScene extends Phaser.Scene {
 
       const pillW = labelText.width + 14
       const pillBg = this.add
-        .rectangle(0, 29, pillW, 18, 0x0d0b09, isCurrent ? 0.94 : 0.82)
+        .rectangle(0, 29, pillW, 18, 0x0d0b09, isCurrent ? 0.94 : isFogged && !isReachable ? 0.55 : 0.82)
         .setStrokeStyle(1, isCurrent ? 0xc59f60 : 0xe0ceb1, isCurrent ? 0.6 : 0.12)
       container.add([pillBg, labelText])
 
@@ -296,7 +315,7 @@ export class WorldScene extends Phaser.Scene {
           this.tweens.add({ targets: container, scale: 1.0, duration: 110 })
         })
         hitTarget.on('pointerdown', () => {
-          this.onNodeClickCallback?.(node.node_name)
+          this.onNodeClickCallback?.(node.node_id, node.node_name, node.visited)
         })
       }
 
@@ -497,30 +516,43 @@ export class WorldScene extends Phaser.Scene {
     maxY: number,
   ): LayoutNode[] {
     if (nodes.length === 0) return []
-    const nodeMap = new Map(nodes.map((n) => [n.node_id, n]))
-    const rootId = nodes.find((n) => n.visited)?.node_id ?? nodes[0].node_id
+    const hasExplicitLayers = nodes.some((n) => typeof n.layer === 'number' && n.layer > 0)
+    const layers = new Map<number, NodeSummary[]>()
 
-    const depth = new Map<string, number>([[rootId, 0]])
-    const queue = [rootId]
-    while (queue.length > 0) {
-      const cur = queue.shift()!
-      const d = depth.get(cur) ?? 0
-      for (const nb of nodeMap.get(cur)?.neighbor_nodes ?? []) {
-        if (nodeMap.has(nb) && !depth.has(nb)) {
-          depth.set(nb, d + 1)
-          queue.push(nb)
+    if (hasExplicitLayers) {
+      // 优先使用分层骨架的固定 layer 列坐标，保证地图永不抖动
+      for (const n of nodes) {
+        const d = n.layer ?? 0
+        if (!layers.has(d)) layers.set(d, [])
+        layers.get(d)!.push(n)
+      }
+      for (const list of layers.values()) {
+        list.sort((a, b) => a.node_id.localeCompare(b.node_id))
+      }
+    } else {
+      const nodeMap = new Map(nodes.map((n) => [n.node_id, n]))
+      const rootId = nodes.find((n) => n.visited)?.node_id ?? nodes[0].node_id
+
+      const depth = new Map<string, number>([[rootId, 0]])
+      const queue = [rootId]
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        const d = depth.get(cur) ?? 0
+        for (const nb of nodeMap.get(cur)?.neighbor_nodes ?? []) {
+          if (nodeMap.has(nb) && !depth.has(nb)) {
+            depth.set(nb, d + 1)
+            queue.push(nb)
+          }
         }
       }
-    }
-    for (const n of nodes) {
-      if (!depth.has(n.node_id)) depth.set(n.node_id, 0)
-    }
-
-    const layers = new Map<number, NodeSummary[]>()
-    for (const n of nodes) {
-      const d = depth.get(n.node_id) ?? 0
-      if (!layers.has(d)) layers.set(d, [])
-      layers.get(d)!.push(n)
+      for (const n of nodes) {
+        if (!depth.has(n.node_id)) depth.set(n.node_id, 0)
+      }
+      for (const n of nodes) {
+        const d = depth.get(n.node_id) ?? 0
+        if (!layers.has(d)) layers.set(d, [])
+        layers.get(d)!.push(n)
+      }
     }
 
     const maxLayer = Math.max(...layers.keys(), 1)

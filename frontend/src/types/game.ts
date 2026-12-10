@@ -93,12 +93,17 @@ export interface MapNode {
   visited: boolean
   event_resolved?: boolean
   active_event?: NodeEvent | null
+  layer?: number
+  is_boss_node?: boolean
+  content_generated?: boolean
 }
 
 export interface NeighborInfo {
   node_id: string
   node_name: string
   node_type: NodeType
+  visited?: boolean
+  is_boss_node?: boolean
 }
 
 export interface WorldState {
@@ -165,6 +170,9 @@ export interface NodeSummary {
   visited: boolean
   event_resolved?: boolean
   active_event_type?: EventType | null
+  layer?: number
+  is_boss_node?: boolean
+  content_generated?: boolean
 }
 
 export interface GameSnapshot {
@@ -185,6 +193,7 @@ export interface ComboItem {
 }
 
 export interface RollDetail {
+  actor_name?: string
   attr_name: AttrKey | string
   attr_value: number
   difficulty: number

@@ -52,9 +52,9 @@ onMounted(() => {
   const h = Math.max(170, Math.floor(containerRef.value.clientHeight))
 
   scene = new WorldScene()
-  scene.setNodeClickHandler((nodeName: string) => {
+  scene.setNodeClickHandler((nodeId: string, nodeName: string, visited: boolean) => {
     if (store.isStreaming) return
-    store.sendAction(`前往${nodeName}`)
+    store.sendAction(visited ? `前往${nodeName}` : `探索${nodeName}（${nodeId}）`)
   })
 
   game = new Phaser.Game({
