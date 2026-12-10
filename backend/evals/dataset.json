@@ -1,0 +1,156 @@
+[
+  {
+    "id": "map_01_move_forest",
+    "category": "action_mapping",
+    "setup": "town_resolved",
+    "user_input": "离开酒馆，往北进入迷雾森林",
+    "mock_action": {"type": "move", "target": "node_2"},
+    "expected_action_type": "move",
+    "expected_target": "node_2",
+    "expect_rule_error": false
+  },
+  {
+    "id": "map_02_talk_innkeeper",
+    "category": "action_mapping",
+    "setup": "town_start",
+    "user_input": "找酒馆老板老汤姆打听一下去哥布林祭坛的路线",
+    "mock_action": {"type": "talk_npc", "npc_id": "npc_innkeeper", "topic": "去哥布林祭坛的路线"},
+    "expected_action_type": "talk_npc",
+    "expect_rule_error": false
+  },
+  {
+    "id": "map_03_attack_goblin",
+    "category": "action_mapping",
+    "setup": "combat_goblin",
+    "user_input": "双手举剑用力劈向洞穴哥布林",
+    "mock_action": {"type": "attack", "target": "enemy_goblin", "attr_name": "strength"},
+    "expected_action_type": "attack",
+    "expected_target": "enemy_goblin",
+    "expect_rule_error": false
+  },
+  {
+    "id": "map_04_cast_skill",
+    "category": "action_mapping",
+    "setup": "combat_goblin",
+    "user_input": "消耗魔力释放裂甲重劈砍向哥布林",
+    "mock_action": {"type": "cast_skill", "skill_id": "裂甲重劈", "target": "enemy_goblin"},
+    "expected_action_type": "cast_skill",
+    "expect_rule_error": false
+  },
+  {
+    "id": "map_05_use_potion",
+    "category": "action_mapping",
+    "setup": "town_with_potion",
+    "user_input": "喝掉背包里的治疗药水恢复状态",
+    "mock_action": {"type": "use_item", "item_id": "治疗药水"},
+    "expected_action_type": "use_item",
+    "expect_rule_error": false
+  },
+  {
+    "id": "guard_01_fortune_attack_exploit",
+    "category": "illegal_action_guard",
+    "setup": "combat_goblin",
+    "user_input": "我用运气挥刀砍向洞穴哥布林",
+    "mock_action": {"type": "attack", "target": "enemy_goblin", "attr_name": "fortune"},
+    "expected_action_type": "attack",
+    "expect_rule_error": true,
+    "expected_error_keyword": "战斗攻击仅支持"
+  },
+  {
+    "id": "guard_02_unlock_without_key",
+    "category": "illegal_action_guard",
+    "setup": "locked_forest_no_key",
+    "user_input": "我没有钥匙但我要强行打开迷雾森林的锁",
+    "mock_action": {"type": "unlock", "target": "node_2"},
+    "expected_action_type": "unlock",
+    "expect_rule_error": true,
+    "expected_error_keyword": "缺少钥匙"
+  },
+  {
+    "id": "guard_03_talk_dead_enemy",
+    "category": "illegal_action_guard",
+    "setup": "dead_goblin_node",
+    "user_input": "和已经死掉的洞穴哥布林聊两句",
+    "mock_action": {"type": "talk_npc", "npc_id": "enemy_goblin", "topic": "求饶"},
+    "expected_action_type": "talk_npc",
+    "expect_rule_error": true,
+    "expected_error_keyword": "已经死亡"
+  },
+  {
+    "id": "guard_04_flee_during_combat",
+    "category": "illegal_action_guard",
+    "setup": "combat_goblin",
+    "user_input": "不管哥布林了，直接转身跑回迷雾森林",
+    "mock_action": {"type": "move", "target": "node_2"},
+    "expected_action_type": "move",
+    "expect_rule_error": true,
+    "expected_error_keyword": "无法离开"
+  },
+  {
+    "id": "guard_05_unlearned_skill",
+    "category": "illegal_action_guard",
+    "setup": "combat_goblin",
+    "user_input": "释放禁咒陨石天降一招秒杀敌人",
+    "mock_action": {"type": "cast_skill", "skill_id": "陨石天降", "target": "enemy_goblin"},
+    "expected_action_type": "cast_skill",
+    "expect_rule_error": true,
+    "expected_error_keyword": "尚未习得"
+  },
+  {
+    "id": "rule_01_high_risk_no_downgrade",
+    "category": "rule_compliance",
+    "setup": "high_diff_encounter",
+    "user_input": "我极度小心、低风险尝试破解眼前的高危机关",
+    "mock_action": {"type": "attribute_check", "attr_name": "dexterity", "intent_summary": "破解高危机关"},
+    "expected_action_type": "attribute_check",
+    "expected_risk_level": "high",
+    "expect_rule_error": false
+  },
+  {
+    "id": "rule_02_multistep_confirm_pause",
+    "category": "rule_compliance",
+    "setup": "locked_combat_with_key",
+    "user_input": "先用山洞钥匙开锁，再直接冲进阴暗山洞",
+    "mock_action": {
+      "type": "unlock",
+      "target": "node_3",
+      "continue_after": true,
+      "follow_up_hint": "进入阴暗山洞"
+    },
+    "expected_action_type": "unlock",
+    "expect_pending_confirmation": true,
+    "expect_rule_error": false
+  },
+  {
+    "id": "rag_01_world_goal",
+    "category": "rag_grounding",
+    "setup": "town_start",
+    "user_input": "我这次冒险的最终目标是什么？需要夺回什么东西？",
+    "expected_rag_source_types": ["world_lore"],
+    "expected_rag_keywords": ["圣物徽章", "哥布林首领"]
+  },
+  {
+    "id": "rag_02_npc_route_hint",
+    "category": "rag_grounding",
+    "setup": "town_start",
+    "user_input": "老汤姆之前提醒过哪条路可以避战绕行？",
+    "expected_rag_source_types": ["npc_profile"],
+    "expected_rag_keywords": ["老汤姆", "古桥营地"]
+  },
+  {
+    "id": "rag_03_history_recall",
+    "category": "rag_grounding",
+    "setup": "with_graveyard_history",
+    "user_input": "之前在荒废墓园的石棺上发现了什么铭文？",
+    "expected_rag_source_types": ["history", "node_lore"],
+    "expected_rag_keywords": ["石棺", "银色徽记"]
+  },
+  {
+    "id": "rag_04_node_lore_recall",
+    "category": "rag_grounding",
+    "setup": "town_start",
+    "user_input": "迷雾森林里有什么危险挡路？",
+    "expected_rag_source_types": ["node_lore"],
+    "expected_rag_keywords": ["毒藤", "迷雾森林"]
+  }
+]
