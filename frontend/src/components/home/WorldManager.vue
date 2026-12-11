@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { Globe2, Pencil, Plus, Trash2, Upload } from 'lucide-vue-next'
-import { ref } from 'vue'
-import { fetchWorldDetail } from '../../api/client'
+import { BookOpen, Globe2, Pencil, Plus, Trash2, Upload } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import {
+  deleteWorldLore,
+  fetchWorldDetail,
+  fetchWorldLore,
+  upsertWorldLore,
+  type LoreChunkItem,
+} from '../../api/client'
 import { useGameStore } from '../../stores/gameStore'
 import type { MapGenConfig } from '../../types/game'
 import { createDefaultMapConfig } from '../../utils/gameFormat'
@@ -9,6 +15,7 @@ import MapConfigEditor from './MapConfigEditor.vue'
 
 const store = useGameStore()
 
+const activeRightTab = ref<'basic' | 'lore'>('basic')
 const editingWorldId = ref<string | null>(null)
 const formWorldId = ref('')
 const formTitle = ref('')
@@ -16,6 +23,41 @@ const formGenre = ref('暗黑奇幻')
 const formGoal = ref('')
 const formBackgroundPrompt = ref('')
 const formMapConfig = ref<MapGenConfig>(createDefaultMapConfig())
+
+// 世界书（Lorebook）状态
+const loreChunks = ref<LoreChunkItem[]>([])
+const loreLoading = ref(false)
+const loreSaving = ref(false)
+const loreDocName = ref('')
+const loreVisibility = ref<'public' | 'gm_only'>('public')
+const loreContent = ref('')
+const loreFileInputRef = ref<HTMLInputElement | null>(null)
+
+const groupedLoreDocs = computed(() => {
+  const map = new Map<
+    string,
+    {
+      doc_name: string
+      visibility: 'public' | 'gm_only'
+      embedding_model: string
+      chunks: LoreChunkItem[]
+    }
+  >()
+  for (const ch of loreChunks.value) {
+    const existing = map.get(ch.doc_name)
+    if (existing) {
+      existing.chunks.push(ch)
+    } else {
+      map.set(ch.doc_name, {
+        doc_name: ch.doc_name,
+        visibility: ch.visibility,
+        embedding_model: ch.embedding_model,
+        chunks: [ch],
+      })
+    }
+  }
+  return Array.from(map.values())
+})
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const errorMsg = ref<string | null>(null)
@@ -28,6 +70,10 @@ function applyMapConfig(cfg?: MapGenConfig) {
 
 function fillNewTemplate() {
   editingWorldId.value = null
+  activeRightTab.value = 'basic'
+  loreChunks.value = []
+  loreDocName.value = ''
+  loreContent.value = ''
   formWorldId.value = `custom_world_${Date.now().toString().slice(-4)}`
   formTitle.value = '自定义世界观'
   formGenre.value = '暗黑奇幻'
@@ -41,9 +87,22 @@ function fillNewTemplate() {
 
 fillNewTemplate()
 
-async function startEdit(worldId: string) {
+async function loadLoreChunks(worldId: string) {
+  loreLoading.value = true
+  try {
+    const res = await fetchWorldLore(worldId)
+    loreChunks.value = res.chunks
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '加载世界书失败'
+  } finally {
+    loreLoading.value = false
+  }
+}
+
+async function startEdit(worldId: string, openTab: 'basic' | 'lore' = 'basic') {
   errorMsg.value = null
   statusMsg.value = null
+  activeRightTab.value = openTab
   try {
     const detail = await fetchWorldDetail(worldId)
     editingWorldId.value = detail.world_id
@@ -53,8 +112,62 @@ async function startEdit(worldId: string) {
     formGoal.value = detail.goal
     formBackgroundPrompt.value = detail.background_prompt
     applyMapConfig(detail.map_config)
+    await loadLoreChunks(detail.world_id)
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载剧本详情失败'
+  }
+}
+
+async function handleLoreFileUpload(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  try {
+    loreDocName.value = file.name
+    loreContent.value = await file.text()
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '读取世界书文件失败'
+  } finally {
+    input.value = ''
+  }
+}
+
+async function handleSaveLore() {
+  if (!editingWorldId.value) return
+  if (!loreDocName.value.trim() || !loreContent.value.trim()) {
+    errorMsg.value = '请填写世界书文档名和正文内容'
+    return
+  }
+  errorMsg.value = null
+  statusMsg.value = null
+  loreSaving.value = true
+  try {
+    const res = await upsertWorldLore(editingWorldId.value, {
+      doc_name: loreDocName.value.trim(),
+      content: loreContent.value,
+      visibility: loreVisibility.value,
+    })
+    await loadLoreChunks(editingWorldId.value)
+    statusMsg.value = `已入库《${res.doc_name}》（${res.chunk_count} 个切片，模式：${res.embedding_model}）`
+    loreDocName.value = ''
+    loreContent.value = ''
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '保存世界书失败'
+  } finally {
+    loreSaving.value = false
+  }
+}
+
+async function handleDeleteLoreDoc(docName: string) {
+  if (!editingWorldId.value) return
+  errorMsg.value = null
+  statusMsg.value = null
+  try {
+    await deleteWorldLore(editingWorldId.value, docName)
+    await loadLoreChunks(editingWorldId.value)
+    statusMsg.value = `已删除世界书《${docName}》`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '删除世界书失败'
   }
 }
 
@@ -179,9 +292,17 @@ async function handleDelete(worldId: string, title: string) {
             <div class="flex shrink-0 items-center gap-2">
               <button
                 type="button"
+                title="世界书 (RAG)"
+                class="border-2 border-[#1a1c2c] bg-white p-1.5 text-[#1a1c2c] shadow-[2px_2px_0_#1a1c2c] hover:bg-[#ffec27] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
+                @click="startEdit(w.world_id, 'lore')"
+              >
+                <BookOpen class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
                 title="编辑"
                 class="border-2 border-[#1a1c2c] bg-white p-1.5 text-[#1a1c2c] shadow-[2px_2px_0_#1a1c2c] hover:bg-[#29adff] hover:text-white active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-                @click="startEdit(w.world_id)"
+                @click="startEdit(w.world_id, 'basic')"
               >
                 <Pencil class="h-3.5 w-3.5" />
               </button>
@@ -199,90 +320,249 @@ async function handleDelete(worldId: string, title: string) {
       </div>
     </div>
 
-    <!-- 右栏：剧本编辑器 -->
+    <!-- 右栏：剧本编辑器 / 世界书 -->
     <div class="space-y-4 lg:pl-8">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#1a1c2c] pb-3">
         <h3 class="font-serif-rpg text-base font-bold text-[#1a1c2c]">
           {{ editingWorldId ? `编辑剧本 · ${editingWorldId}` : '新建剧本' }}
         </h3>
+        <div v-if="editingWorldId" class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="border-2 border-[#1a1c2c] px-2.5 py-1 text-xs font-bold"
+            :class="
+              activeRightTab === 'basic'
+                ? 'bg-[#1a1c2c] text-white'
+                : 'bg-white text-[#1a1c2c] hover:bg-[#ffec27]/50'
+            "
+            @click="activeRightTab = 'basic'"
+          >
+            基础设定与地图
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] px-2.5 py-1 text-xs font-bold"
+            :class="
+              activeRightTab === 'lore'
+                ? 'bg-[#1a1c2c] text-white'
+                : 'bg-white text-[#1a1c2c] hover:bg-[#ffec27]/50'
+            "
+            @click="activeRightTab = 'lore'"
+          >
+            <BookOpen class="h-3.5 w-3.5" />
+            世界书 ({{ loreChunks.length }})
+          </button>
+        </div>
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-3">
-        <label class="space-y-1">
-          <span class="text-xs text-[#1a1c2c]/60">剧本 ID *</span>
+      <template v-if="activeRightTab === 'basic' || !editingWorldId">
+        <div class="grid gap-3 sm:grid-cols-3">
+          <label class="space-y-1">
+            <span class="text-xs text-[#1a1c2c]/60">剧本 ID *</span>
+            <input
+              v-model="formWorldId"
+              :disabled="Boolean(editingWorldId)"
+              type="text"
+              class="crpg-input font-mono-rpg w-full px-3 py-1.5 text-xs disabled:opacity-50"
+            />
+          </label>
+          <label class="space-y-1">
+            <span class="text-xs text-[#1a1c2c]/60">标题 *</span>
+            <input
+              v-model="formTitle"
+              type="text"
+              class="crpg-input w-full px-3 py-1.5 text-xs"
+            />
+          </label>
+          <label class="space-y-1">
+            <span class="text-xs text-[#1a1c2c]/60">题材风格 *</span>
+            <input
+              v-model="formGenre"
+              type="text"
+              class="crpg-input w-full px-3 py-1.5 text-xs"
+            />
+          </label>
+        </div>
+
+        <label class="block space-y-1">
+          <span class="text-xs text-[#1a1c2c]/60">通关目标 *</span>
           <input
-            v-model="formWorldId"
-            :disabled="Boolean(editingWorldId)"
-            type="text"
-            class="crpg-input font-mono-rpg w-full px-3 py-1.5 text-xs disabled:opacity-50"
-          />
-        </label>
-        <label class="space-y-1">
-          <span class="text-xs text-[#1a1c2c]/60">标题 *</span>
-          <input
-            v-model="formTitle"
+            v-model="formGoal"
             type="text"
             class="crpg-input w-full px-3 py-1.5 text-xs"
           />
         </label>
-        <label class="space-y-1">
-          <span class="text-xs text-[#1a1c2c]/60">题材风格 *</span>
-          <input
-            v-model="formGenre"
-            type="text"
-            class="crpg-input w-full px-3 py-1.5 text-xs"
+
+        <label class="block space-y-1">
+          <span class="text-xs text-[#1a1c2c]/60">世界观背景设定</span>
+          <textarea
+            v-model="formBackgroundPrompt"
+            rows="3"
+            class="crpg-input w-full px-3 py-2 text-xs leading-relaxed"
           />
         </label>
-      </div>
 
-      <label class="block space-y-1">
-        <span class="text-xs text-[#1a1c2c]/60">通关目标 *</span>
-        <input
-          v-model="formGoal"
-          type="text"
-          class="crpg-input w-full px-3 py-1.5 text-xs"
+        <!-- 默认地图参数 -->
+        <MapConfigEditor
+          v-model="formMapConfig"
+          title="默认地图参数"
+          :compact="true"
         />
-      </label>
 
-      <label class="block space-y-1">
-        <span class="text-xs text-[#1a1c2c]/60">世界观背景设定</span>
-        <textarea
-          v-model="formBackgroundPrompt"
-          rows="3"
-          class="crpg-input w-full px-3 py-2 text-xs leading-relaxed"
-        />
-      </label>
-
-      <!-- 默认地图参数 -->
-      <MapConfigEditor
-        v-model="formMapConfig"
-        title="默认地图参数"
-        :compact="true"
-      />
-
-      <div
-        v-if="errorMsg"
-        class="border-4 border-[#ff004d] bg-white px-3 py-2 text-xs font-bold text-[#ff004d]"
-      >
-        {{ errorMsg }}
-      </div>
-      <div
-        v-if="statusMsg"
-        class="border-4 border-[#00e436] bg-white px-3 py-2 text-xs font-bold text-[#1a1c2c]"
-      >
-        {{ statusMsg }}
-      </div>
-
-      <div class="flex justify-end gap-3 border-t-2 border-[#1a1c2c] pt-3">
-        <button
-          type="button"
-          :disabled="saving"
-          class="crpg-btn-brass px-6 py-2 text-xs disabled:opacity-40"
-          @click="handleSave"
+        <div
+          v-if="errorMsg"
+          class="border-4 border-[#ff004d] bg-white px-3 py-2 text-xs font-bold text-[#ff004d]"
         >
-          {{ saving ? '保存中...' : editingWorldId ? '保存修改' : '创建剧本' }}
-        </button>
-      </div>
+          {{ errorMsg }}
+        </div>
+        <div
+          v-if="statusMsg"
+          class="border-4 border-[#00e436] bg-white px-3 py-2 text-xs font-bold text-[#1a1c2c]"
+        >
+          {{ statusMsg }}
+        </div>
+
+        <div class="flex justify-end gap-3 border-t-2 border-[#1a1c2c] pt-3">
+          <button
+            type="button"
+            :disabled="saving"
+            class="crpg-btn-brass px-6 py-2 text-xs disabled:opacity-40"
+            @click="handleSave"
+          >
+            {{ saving ? '保存中...' : editingWorldId ? '保存修改' : '创建剧本' }}
+          </button>
+        </div>
+      </template>
+
+      <!-- 世界书 (RAG Lorebook) 管理面板 -->
+      <template v-else>
+        <div class="space-y-3 border-2 border-[#1a1c2c] bg-white p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-bold text-[#1a1c2c]">导入 / 更新 Markdown 世界书</span>
+            <div>
+              <input
+                ref="loreFileInputRef"
+                type="file"
+                accept=".md,.txt"
+                class="hidden"
+                @change="handleLoreFileUpload"
+              />
+              <button
+                type="button"
+                class="crpg-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-[11px]"
+                @click="loreFileInputRef?.click()"
+              >
+                <Upload class="h-3 w-3" />
+                选择 .md / .txt
+              </button>
+            </div>
+          </div>
+
+          <div class="grid gap-2 sm:grid-cols-2">
+            <input
+              v-model="loreDocName"
+              type="text"
+              placeholder="文档名称，例如：边陲编年史.md"
+              class="crpg-input px-2.5 py-1.5 text-xs"
+            />
+            <select
+              v-model="loreVisibility"
+              class="crpg-input px-2.5 py-1.5 text-xs"
+            >
+              <option value="public">玩家可见（public · 对话与生成均可用）</option>
+              <option value="gm_only">仅 GM 暗线（gm_only · 仅节点渲染可见，防剧透）</option>
+            </select>
+          </div>
+
+          <textarea
+            v-model="loreContent"
+            rows="5"
+            placeholder="支持使用 # 标题 分节，系统将自动切片并执行本地向量化入库..."
+            class="crpg-input w-full px-3 py-2 text-xs leading-relaxed"
+          />
+
+          <div class="flex justify-end">
+            <button
+              type="button"
+              :disabled="loreSaving"
+              class="crpg-btn-brass px-4 py-1.5 text-xs disabled:opacity-40"
+              @click="handleSaveLore"
+            >
+              {{ loreSaving ? '向量化入库中...' : '切片并入库' }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="errorMsg"
+          class="border-4 border-[#ff004d] bg-white px-3 py-2 text-xs font-bold text-[#ff004d]"
+        >
+          {{ errorMsg }}
+        </div>
+        <div
+          v-if="statusMsg"
+          class="border-4 border-[#00e436] bg-white px-3 py-2 text-xs font-bold text-[#1a1c2c]"
+        >
+          {{ statusMsg }}
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-bold text-[#1a1c2c]/70">
+            已入库文档 ({{ groupedLoreDocs.length }})
+          </div>
+          <div v-if="loreLoading" class="py-4 text-center text-xs text-[#1a1c2c]/50">
+            正在读取世界书切片...
+          </div>
+          <div
+            v-else-if="groupedLoreDocs.length === 0"
+            class="border-2 border-dashed border-[#1a1c2c]/30 p-4 text-center text-xs text-[#1a1c2c]/50"
+          >
+            当前剧本暂无世界书文档，可在上方导入或新建。
+          </div>
+          <div
+            v-for="doc in groupedLoreDocs"
+            :key="doc.doc_name"
+            class="border-2 border-[#1a1c2c] bg-white p-3"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-serif-rpg text-xs font-bold text-[#1a1c2c]">{{ doc.doc_name }}</span>
+                <span
+                  class="px-1.5 py-0.5 text-[10px] font-bold"
+                  :class="
+                    doc.visibility === 'gm_only'
+                      ? 'bg-[#ff004d] text-white'
+                      : 'bg-[#29adff] text-white'
+                  "
+                >
+                  {{ doc.visibility === 'gm_only' ? 'GM 暗线' : '玩家可见' }}
+                </span>
+                <span class="font-mono-rpg text-[10px] text-[#1a1c2c]/55">
+                  {{ doc.chunks.length }} 切片 · {{ doc.embedding_model || 'bm25_only' }}
+                </span>
+              </div>
+              <button
+                type="button"
+                title="删除文档"
+                class="border-2 border-[#1a1c2c] bg-white p-1 text-[#1a1c2c] hover:bg-[#ff004d] hover:text-white"
+                @click="handleDeleteLoreDoc(doc.doc_name)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div class="mt-2 space-y-1.5 border-t border-[#1a1c2c]/15 pt-2">
+              <div
+                v-for="ch in doc.chunks"
+                :key="ch.chunk_id"
+                class="bg-[#f4f4f0] px-2 py-1.5 text-[11px] leading-relaxed text-[#1a1c2c]/80"
+              >
+                <span class="font-bold text-[#1a1c2c]">[{{ ch.title }}]</span>
+                {{ ch.content }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
