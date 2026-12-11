@@ -26,7 +26,7 @@
 | `GET` | `/api/game/events?limit=50` | 按 `version` 升序返回确定性规则引擎事件日志 |
 | `GET` | `/api/game/traces?limit=30` | 查询最近的 Agent 执行追踪记录（耗时、步骤、重试、降级、RAG 命中） |
 | `GET` | `/api/game/traces/{trace_id}` | 查询单条 Agent 执行追踪详情 |
-| `GET` | `/api/game/rag/search?q=...&top_k=4` | 对当前世界观、节点、NPC 与近期历史执行 BM25 检索 |
+| `GET` | `/api/game/rag/search?q=...&top_k=4` | 对当前世界观、世界书、节点、NPC 与近期历史执行 Hybrid RAG 检索 |
 | `GET` | `/api/game/items/catalog?world_id=...` | 查看 LLM 生成并持久化的道具图鉴 |
 
 ### `POST /api/game/new` 请求体示例
@@ -49,10 +49,10 @@
 - `world`: `{ version, action_count, current_node_id }`
 - `world_meta`: 当前剧本元信息（`world_id`, `title`, `genre`, `goal`, `map_config`, `game_status`）
 - `game_status`: `"playing" | "victory" | "defeat"`
-- `current_node`: 当前节点详情（含 `node_type`, `layer`, `difficulty`, `active_event`, `event_resolved`, `town_services_used`, `town_services_limit`, `is_boss_node` 等）
-- `neighbors` / `all_nodes`: 相邻节点与全图节点摘要（供 Phaser 3 渲染分层路线图）
-- `node_enemies` / `node_npcs`: 当前节点绑定的敌人与 NPC 列表
-- `player`: 玩家实体（`attributes`, `effective_attributes`, `hp`, `max_hp`, `mp`, `max_mp`, `supplies`, `max_supplies`, `stress`, `max_stress`, `is_alive`, `extra_dice`, `status_effects`, `skills`, `pending_skills`, `inventory`）
+- `current_node`: 当前节点详情（含 `node_type`, `layer`, `difficulty`, `active_event`, `event_resolved`, `town_services_used`, `town_services_limit`, `shop_items`, `treasure_options`, `is_boss_node` 等）
+- `neighbors` / `all_nodes`: 相邻推进节点与全图 DAG 节点摘要（含 `can_move` / `move_lock_reason`）
+- `node_enemies` / `node_npcs`: 当前节点绑定的敌人（含 `next_intent` 下回合意图预告）与 NPC 列表
+- `player`: 玩家实体（`attributes`, `effective_attributes`, `hp`, `max_hp`, `mp`, `max_mp`, `supplies`, `max_supplies`, `stress`, `max_stress`, `is_alive`, `extra_dice`, `status_effects`, `skills`（含 `synergy_role`, `cooldown`, `cooldown_remaining`, `level`）, `pending_skills`, `pending_skill_choices`, `quick_potion_used`, `inventory`）
 
 ---
 
@@ -67,7 +67,7 @@
 | `PUT` | `/api/game/characters/{profile_id}` | 更新人物卡（保留已有初始招牌技能） |
 | `DELETE` | `/api/game/characters/{profile_id}` | 删除人物卡 |
 
-### 3.2 世界观剧本管理
+### 3.2 世界观剧本与世界书（Lorebook）管理
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | `GET` | `/api/game/worlds` | 获取可用世界观剧本摘要列表 |
@@ -75,19 +75,28 @@
 | `POST` | `/api/game/worlds/upload` | 上传/新建世界观剧本 JSON（执行路径安全、Schema 与 BFS 连通性校验） |
 | `PUT` | `/api/game/worlds/{world_id}` | 更新指定世界观剧本 |
 | `DELETE` | `/api/game/worlds/{world_id}` | 删除指定世界观剧本 |
+| `GET` | `/api/game/worlds/{world_id}/lore` | 获取指定世界观的世界书（Lorebook）条目列表 |
+| `POST` | `/api/game/worlds/{world_id}/lore` | 新增或更新世界书条目（供 Hybrid RAG 检索使用） |
+| `DELETE` | `/api/game/worlds/{world_id}/lore` | 删除指定世界书条目 |
 
 ---
 
-## 4. 确定性战斗、事件、城镇与技能操作 (`/api/game`)
+## 4. 确定性推进、战斗、节点交互与技能操作 (`/api/game`)
 
 以下接口直接调用确定性规则引擎，统一返回 `result`、`rolls`、`state_changes`、日志记录及最新 `snapshot`：
 
 | 方法 | 路径 | 请求体 / 说明 |
 | :--- | :--- | :--- |
+| `POST` | `/api/game/move` | `{"target_node_id": "..."}` — 单向 DAG 推进至下一层相邻节点（自动校验未清理敌人/未结算事件/待领技能） |
 | `POST` | `/api/game/combat/attack` | `{"target_id": "...", "attr_name": "strength\|dexterity\|intelligence"}` — 战斗界面直接发动物理/法术攻击 |
-| `POST` | `/api/game/skill` | `{"skill_id": "...", "target_id": "可选"}` — 释放角色已习得的 MP 技能（`self` 技能战斗内外均可用） |
-| `POST` | `/api/game/event/choice` | `{"choice_id": "..."}` — 执行事件节点的结构化 3 选 1 方案 |
-| `POST` | `/api/game/town/action` | `{"action_type": "camp_rest\|resupply\|calm_mind\|leave_town"}` — 执行城镇有限整备操作 |
+| `POST` | `/api/game/combat/defend` | 无请求体 — 进入防御姿态（本回合受击减伤 50%、恢复 MP、降低压力，并触发敌人回合） |
+| `POST` | `/api/game/skill` | `{"skill_id": "...", "target_id": "可选"}` — 释放已习得 MP 技能（含冷却校验与 `setup`/`detonate`/`echo`/`sustain` 连携结算） |
+| `POST` | `/api/game/event/choice` | `{"choice_id": "..."}` — 执行事件节点的结构化 3 选 1 方案（部分分支可触发伏击转入战斗） |
+| `POST` | `/api/game/town/action` | `{"action_type": "camp_rest\|resupply\|calm_mind\|upgrade_skill\|leave_town", "skill_id": "强化技能时必填"}` — 执行营地有限整备或强化技能至 Lv.2 |
+| `POST` | `/api/game/shop/buy` | `{"offer_id": "..."}` — 在商铺节点消耗补给购买商品 |
+| `POST` | `/api/game/shop/leave` | 无请求体 — 离开商铺并解除节点推进锁定 |
+| `POST` | `/api/game/treasure/pick` | `{"option_id": "..."}` — 在遗物宝箱节点 3 选 1 领取异形遗物 |
+| `POST` | `/api/game/skills/reward/pick` | `{"skill_id": "可选，为空表示跳过", "replace_skill_id": "满4个时必填"}` — 战斗胜利后从 3 选 1 技能池中领悟/替换或跳过 |
 | `POST` | `/api/game/skills/learn` | `{"skill_id": "...", "replace_skill_id": "满4个时必填"}` — 从 `pending_skills` 习得或替换技能 |
 | `DELETE` | `/api/game/skills/pending/{skill_id}` | 放弃单个待领悟技能 |
 
@@ -97,7 +106,7 @@
 
 | 方法 | 路径 | 请求体 / 说明 |
 | :--- | :--- | :--- |
-| `POST` | `/api/game/inventory/use` | `{"item_id": "..."}` — 使用背包中的消耗品或钥匙道具（战斗中使用同时记录极简战斗日志） |
+| `POST` | `/api/game/inventory/use` | `{"item_id": "..."}` — 使用背包中的消耗品或钥匙道具（战斗中每回合第 1 次喝药为免费快捷动作，不消耗本回合主行动） |
 | `POST` | `/api/game/inventory/loot/place` | `{"item_id": "...", "x": 0, "y": 0, "rotated": false, "rotation": 0}` — 将待拾取战利品拖入背包格子 |
 | `POST` | `/api/game/inventory/move` | `{"item_id": "...", "x": 0, "y": 0, "rotated": false, "rotation": 0}` — 在背包格子内移动或四向旋转物品 |
 | `POST` | `/api/game/inventory/sort` | 一键整理背包（按占格数降序 first-fit 自动装箱） |
@@ -161,11 +170,21 @@
 ### 8.1 节点类型 (`node_type`) 与事件类型 (`event_type`)
 | `node_type` | `event_type` | 说明 |
 | :--- | :--- | :--- |
-| `town` | `rest` | 城镇节点（安全区，支持有限次数整备） |
-| `event` | `encounter` | 事件节点（结构化 3 选 1 困境，亦支持自由检定） |
-| `combat` | `combat` | 战斗节点（绑定敌人，支持物理/法术攻击与技能释放） |
+| `town` | `rest` | 营地/城镇节点（安全区，支持有限次数休整、补给、平复压力与技能强化） |
+| `event` | `encounter` | 事件节点（结构化 3 选 1 困境，部分选项可能触发伏击进入战斗，亦支持自由检定） |
+| `combat` | `combat` | 战斗节点（绑定敌人并预告下回合意图，支持普攻、防御、连携技能与快捷喝药） |
+| `shop` | `shop` | 商铺节点（消耗补给选购异形装备或药剂） |
+| `treasure` | `treasure` | 遗物宝箱节点（3 选 1 获取异形遗物） |
 
-### 8.2 判定结果 (`outcome`)
+### 8.2 技能连携定位 (`synergy_role`)
+| `synergy_role` | 中文标签 | 联动机制 |
+| :--- | :--- | :--- |
+| `setup` | 铺垫 | 施放后为目标施加破甲/致盲/动摇等异常状态，为引爆技能创造条件 |
+| `detonate` | 引爆 | 目标存在异常状态时触发连携：伤害提升（最高 1.65x）并返还部分 MP |
+| `echo` | 回响 | 施放后赋予自身 `resonance`（共鸣）蓄能，使下一次技能获得额外威力加成与强化效果 |
+| `sustain` | 续航 | 治疗/减压并缩短其他技能 1 回合冷却，维持长线循环 |
+
+### 8.3 判定结果 (`outcome`)
 | 值 | 中文含义 | 规则条件 |
 | :--- | :--- | :--- |
 | `critical_success` | 大成功 | 原骰 `1~5` 或 `最终点数 <= 属性 // 2` |
@@ -174,10 +193,10 @@
 | `failure` | 失败 | `最终点数 > 属性` |
 | `critical_failure` | 大失败 | 原骰 `96~100`（强制）或 `最终点数 >= 属性 * 2` |
 
-### 8.3 六维属性 (`attr_name`)
+### 8.4 六维属性 (`attr_name`)
 `strength`（力量） / `dexterity`（敏捷） / `intelligence`（智力） / `fortune`（运气） / `will`（意志） / `tolerance`（生理耐受）
 
-### 8.4 状态变化作用域 (`state_changes[].scope`)
+### 8.5 状态变化作用域 (`state_changes[].scope`)
 | `scope` | `field` 示例 | 说明 |
 | :--- | :--- | :--- |
 | `world` | `current_node` | 玩家所在节点切换 |
