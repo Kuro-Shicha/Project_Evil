@@ -12,7 +12,7 @@ from app.core.models import (
     MapGenConfig,
     TOTAL_ALLOCATION_POINTS,
 )
-from app.core.rag import retrieve_game_context
+from app.core.rag import ingest_lore_document, retrieve_game_context
 from app.core.world_loader import (
     delete_world_template,
     list_world_templates,
@@ -162,10 +162,64 @@ def get_agent_trace_detail(trace_id: str):
 
 
 @router.get("/rag/search")
-def search_rag_knowledge(q: str, top_k: int = 4):
-    """调试/展示接口：针对当前世界观、NPC 资料与历史剧情执行 RAG 检索并返回来源与得分"""
-    hits = retrieve_game_context(store, query=q, top_k=max(1, min(10, top_k)))
-    return {"query": q, "hits": hits}
+def search_rag_knowledge(q: str, top_k: int = 4, scope: str = "player"):
+    """调试/展示接口：针对当前世界观、世界书、NPC 资料与历史剧情执行 Hybrid RAG 检索并返回来源与得分"""
+    valid_scope = "gm" if scope == "gm" else "player"
+    hits = retrieve_game_context(
+        store,
+        query=q,
+        top_k=max(1, min(10, top_k)),
+        scope=valid_scope,
+    )
+    return {"query": q, "scope": valid_scope, "hits": hits}
+
+
+class LoreDocumentCreate(BaseModel):
+    doc_name: str = Field(..., min_length=1, max_length=80)
+    content: str = Field(..., min_length=1, max_length=50000)
+    visibility: str = Field(default="public", pattern="^(public|gm_only)$")
+
+
+@router.get("/worlds/{world_id}/lore")
+def list_world_lore(world_id: str):
+    """查询指定世界观下已入库的世界书/Lorebook 切片（不含原始向量字节）"""
+    chunks = store.list_knowledge_chunks(world_id)
+    return {
+        "world_id": world_id,
+        "chunks": [
+            {
+                "chunk_id": c["chunk_id"],
+                "doc_name": c["doc_name"],
+                "title": c["title"],
+                "content": c["content"],
+                "visibility": c["visibility"],
+                "embedding_model": c["embedding_model"],
+                "embedding_dim": c["embedding_dim"],
+                "updated_at": c["updated_at"],
+            }
+            for c in chunks
+        ],
+    }
+
+
+@router.post("/worlds/{world_id}/lore")
+def upsert_world_lore(world_id: str, req: LoreDocumentCreate):
+    """导入/更新世界观设定文档：自动按 Markdown 切分、向量化并持久化"""
+    result = ingest_lore_document(
+        store,
+        world_id=world_id,
+        doc_name=req.doc_name.strip(),
+        content=req.content,
+        visibility=req.visibility,
+    )
+    return result
+
+
+@router.delete("/worlds/{world_id}/lore")
+def delete_world_lore(world_id: str, doc_name: str | None = None):
+    """删除指定世界观下的全部或单篇世界书切片"""
+    deleted = store.delete_knowledge_chunks(world_id=world_id, doc_name=doc_name)
+    return {"world_id": world_id, "doc_name": doc_name, "deleted_count": deleted}
 
 
 # ==================== 人物卡 CRUD ====================
@@ -320,8 +374,59 @@ class TownActionRequest(BaseModel):
     action_type: str = Field(
         ...,
         min_length=1,
-        description="城镇整备操作：camp_rest / resupply / calm_mind / leave_town",
+        description="营火/城镇整备操作：camp_rest / resupply / calm_mind / upgrade_skill / leave_town",
     )
+    skill_id: str | None = Field(default=None, description="upgrade_skill 时指定要强化的技能 ID")
+
+
+class ShopBuyRequest(BaseModel):
+    offer_id: str = Field(..., min_length=1, description="行商商品 ID")
+
+
+class TreasurePickRequest(BaseModel):
+    item_id: str | None = Field(default=None, description="要拾取的遗物 ID（留空则放弃折换金币补给）")
+
+
+class SkillRewardPickRequest(BaseModel):
+    skill_id: str | None = Field(default=None, description="3选1技能ID（留空则跳过换取补给与减压）")
+    replace_skill_id: str | None = Field(default=None, description="满4个技能时指定要替换的旧技能ID")
+
+
+class MoveNodeRequest(BaseModel):
+    target_node_id: str = Field(..., min_length=1, description="要移动前往的相邻节点 ID")
+
+
+@router.post("/move")
+def move_to_node(req: MoveNodeRequest):
+    """确定性移动至指定相邻节点（供地图点击直连，不依赖 LLM 规划器）"""
+
+    def _op() -> dict[str, Any]:
+        before_snap = service.get_snapshot()
+        result = service.move_to(target_node_id=req.target_node_id)
+        after_snap = service.get_snapshot()
+        rolls = extract_rolls(result)
+        state_changes = diff_snapshots(before_snap, after_snap)
+        node = after_snap.get("current_node") or {}
+        evt = node.get("active_event") or {}
+        if evt and not node.get("event_resolved"):
+            intro = f"{node.get('description', '')}\n\n【{evt.get('title', '区域事件')}】{evt.get('description', '')}".strip()
+        else:
+            intro = str(node.get("description") or f"已抵达【{node.get('node_name', req.target_node_id)}】。")
+        move_log = store.append_narrative_log(
+            "dm",
+            intro,
+            rolls=rolls,
+            state_changes=state_changes,
+        )
+        return {
+            "result": result,
+            "rolls": rolls,
+            "state_changes": state_changes,
+            "move_log": move_log,
+            "snapshot": after_snap,
+        }
+
+    return _run_service(_op)
 
 
 def _execute_logged_action(
@@ -371,6 +476,68 @@ def combat_attack(req: CombatAttackRequest):
         log_key="combat_log",
         log_role="combat",
         summary_fn=lambda res: build_minimal_combat_log("attack", res),
+        persist_rolls_in_log=True,
+    )
+
+
+@router.post("/combat/defend")
+def combat_defend():
+    """防守架势：本回合受击减半、恢复 +8 MP、压力 -5，并执行敌人明牌意图"""
+    return _execute_logged_action(
+        lambda: service.defend(player_id="player_1"),
+        log_key="combat_log",
+        log_role="combat",
+        summary_fn=lambda res: build_minimal_combat_log("defend", res),
+        persist_rolls_in_log=True,
+    )
+
+
+@router.post("/shop/buy")
+def buy_shop_offer(req: ShopBuyRequest):
+    """在行商补给站购买商品"""
+    return _execute_logged_action(
+        lambda: service.buy_shop_offer(offer_id=req.offer_id),
+        log_key="shop_log",
+        log_role="system",
+        summary_fn=lambda res: str(res.get("summary") or "完成交易"),
+        include_rolls=False,
+        persist_changes_in_log=True,
+    )
+
+
+@router.post("/shop/leave")
+def leave_shop():
+    """离开行商摊位"""
+    return _execute_logged_action(
+        lambda: service.leave_shop(),
+        log_key="shop_log",
+        log_role="system",
+        summary_fn=lambda res: str(res.get("summary") or "离开行商"),
+        include_rolls=False,
+    )
+
+
+@router.post("/treasure/pick")
+def pick_treasure(req: TreasurePickRequest):
+    """从遗物宝箱 3 选 1 拾取遗物或放弃折换金币补给"""
+    return _execute_logged_action(
+        lambda: service.pick_treasure(item_id=req.item_id),
+        log_key="treasure_log",
+        log_role="system",
+        summary_fn=lambda res: str(res.get("summary") or "开启遗物宝箱"),
+        include_rolls=False,
+        persist_changes_in_log=True,
+    )
+
+
+@router.post("/skills/reward/pick")
+def pick_skill_reward(req: SkillRewardPickRequest):
+    """从战斗后的技能 3 选 1 中挑选习得或跳过换取补给与减压"""
+    return _run_service(
+        lambda: service.pick_skill_reward(
+            skill_id=req.skill_id,
+            replace_skill_id=req.replace_skill_id,
+        )
     )
 
 
@@ -389,9 +556,9 @@ def resolve_event_choice(req: EventChoiceRequest):
 
 @router.post("/town/action")
 def perform_town_action(req: TownActionRequest):
-    """执行城镇有限整备操作（休整 / 补给 / 减压 / 结束整备）"""
+    """执行营火/城镇有限整备操作（休整 / 补给 / 减压 / 磨砺战技 / 结束整备）"""
     return _execute_logged_action(
-        lambda: service.town_action(action_type=req.action_type),
+        lambda: service.town_action(action_type=req.action_type, skill_id=req.skill_id),
         log_key="town_log",
         log_role="system",
         summary_fn=lambda res: str(res.get("summary") or "完成城镇整备"),
@@ -403,12 +570,30 @@ def perform_town_action(req: TownActionRequest):
 @router.post("/skill")
 def cast_player_skill(req: CastSkillRequest):
     """释放角色已习得的 MP 技能，返回判定明细并记录最简日志"""
-    return _execute_logged_action(
-        lambda: service.cast_skill(skill_ref=req.skill_id, target_id=req.target_id),
-        log_key="combat_log",
-        log_role="combat",
-        summary_fn=lambda res: build_minimal_combat_log("cast_skill", res),
-    )
+
+    def _op():
+        before_snap = service.get_snapshot()
+        in_combat = is_snapshot_in_combat(before_snap)
+        result = service.cast_skill(skill_ref=req.skill_id, target_id=req.target_id)
+        after_snap = service.get_snapshot()
+        rolls = extract_rolls(result)
+        state_changes = diff_snapshots(before_snap, after_snap)
+        summary = build_minimal_combat_log("cast_skill", result)
+        combat_log = store.append_narrative_log(
+            "combat" if in_combat else "system",
+            summary,
+            rolls=rolls,
+            state_changes=state_changes if not in_combat else None,
+        )
+        return {
+            "result": result,
+            "rolls": rolls,
+            "state_changes": state_changes,
+            "combat_log": combat_log,
+            "snapshot": after_snap,
+        }
+
+    return _run_service(_op)
 
 
 class LearnSkillRequest(BaseModel):
@@ -446,14 +631,15 @@ def use_item_from_inventory(req: UseItemRequest):
         in_combat = is_snapshot_in_combat(before_snap)
         result = service.use_item(item_ref=req.item_id)
         after_snap = service.get_snapshot()
+        rolls = extract_rolls(result)
         state_changes = diff_snapshots(before_snap, after_snap)
         combat_log = None
         if in_combat:
             summary = build_minimal_combat_log("use_item", result)
-            combat_log = store.append_narrative_log("combat", summary)
+            combat_log = store.append_narrative_log("combat", summary, rolls=rolls)
         return {
             "result": result,
-            "rolls": [],
+            "rolls": rolls,
             "state_changes": state_changes,
             "combat_log": combat_log,
             "snapshot": after_snap,

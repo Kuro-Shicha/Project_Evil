@@ -12,8 +12,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.agent.prompts import NARRATOR_PROMPT, PLANNER_PROMPT, SUGGESTION_PROMPT
 from app.core.diff import diff_snapshots, extract_rolls
-from app.core.llm_utils import strip_code_fence
-from app.core.rag import retrieve_game_context
+from app.core.llm_utils import extract_text_content, strip_code_fence
+from app.core.rag import extract_and_store_turn_facts, retrieve_game_context
 from app.database.store import ConcurrencyError
 from app.runtime import (
     ensure_initialized as _runtime_ensure_initialized,
@@ -69,21 +69,25 @@ class PlannedAction(BaseModel):
 
 
 NODE_TYPE_LABEL = {
-    "town": "城镇节点",
-    "event": "事件节点",
+    "town": "营火节点",
+    "shop": "行商节点",
+    "treasure": "遗物宝箱",
+    "event": "奇遇节点",
     "combat": "战斗节点",
 }
 
 EVENT_TYPE_LABEL = {
     "combat": "战斗事件",
     "encounter": "遭遇事件",
-    "rest": "休整事件",
+    "rest": "营火整备",
+    "shop": "行商交易",
+    "treasure": "遗物宝箱",
 }
 
-# 各角色输出上限：防止模型跑飞的止损阀，正常输出远低于此值
-PLANNER_MAX_TOKENS = 400
-SUGGESTION_MAX_TOKENS = 200
-NARRATOR_MAX_TOKENS = 600
+# 各角色输出上限：留足空间兼容思考/推理模型（如 DeepSeek-R1 / Qwen3 / Gemini 思考模式），避免思考耗尽 token 导致 content 为空
+PLANNER_MAX_TOKENS = 1600
+SUGGESTION_MAX_TOKENS = 600
+NARRATOR_MAX_TOKENS = 1200
 
 
 class GameState(TypedDict, total=False):
@@ -123,8 +127,11 @@ def _emit_stream(payload: dict) -> None:
 
 
 def _parse_json(raw: str) -> Any:
-    """清理模型偶发输出的 ```json 代码块围栏并解析"""
-    return json.loads(strip_code_fence(raw))
+    """清理模型偶发输出的 <think> 思考块、```json 围栏与前后杂文并解析"""
+    cleaned = strip_code_fence(raw)
+    if not cleaned:
+        raise ValueError("LLM 返回空内容（可能因思考/推理 token 耗尽或接口返回空字符串）")
+    return json.loads(cleaned)
 
 
 def _validate_planned_action(raw: str) -> dict[str, Any]:
@@ -219,7 +226,7 @@ def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> l
             HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
         ]
     )
-    parsed = _parse_json(str(resp.content))
+    parsed = _parse_json(extract_text_content(resp.content))
     if isinstance(parsed, list):
         return [str(x).strip() for x in parsed if str(x).strip()][:4]
     return []
@@ -256,18 +263,30 @@ def _format_status_header(snapshot: dict) -> str:
 
 
 def retrieve_rag_node(state: GameState) -> dict:
-    """回合起始节点：初始化追踪上下文，并针对世界观、NPC 资料与历史剧情执行 RAG 检索"""
+    """回合起始节点：初始化追踪上下文，并针对世界观、已探索 NPC 资料、世界书与历史剧情执行防剧透 Hybrid RAG 检索"""
     t0 = time.perf_counter()
     trace_id = state.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}"
     user_input = state.get("user_input", "").strip()
     snapshot = service.get_snapshot()
     cur_node = snapshot.get("current_node") or {}
-    rag_query = f"{user_input} {cur_node.get('node_name', '')}".strip()
+    cur_node_id = str(cur_node.get("node_id") or "")
+    npc_names = " ".join(
+        str(n.get("name") or "") for n in (snapshot.get("node_npcs") or []) if n.get("name")
+    )
+    query_parts = [user_input, str(cur_node.get("node_name") or ""), npc_names]
+    # 当玩家输入较短（可能含代词指代）时，拼接最近一条 DM 叙事末尾辅助语义召回
+    if len(user_input) <= 12:
+        recent = _get_recent_history(limit=2)
+        if recent:
+            query_parts.append(recent[-1]["text"][-80:])
+    rag_query = " ".join(p for p in query_parts if p).strip()
     rag_hits = retrieve_game_context(
         store,
         query=rag_query,
         world_meta=snapshot.get("world_meta") or {},
         top_k=4,
+        scope="player",
+        current_node_id=cur_node_id,
     )
     rag_ms = int((time.perf_counter() - t0) * 1000)
     return {
@@ -349,10 +368,12 @@ def plan_node(state: GameState) -> dict:
     status = state.get("status") or "ok"
     model_error_message: str | None = None
 
+    first_finish_reason = None
     try:
         llm = _get_llm()
         resp = llm.bind(max_tokens=PLANNER_MAX_TOKENS).invoke(messages)
-        raw_output = str(resp.content)
+        first_finish_reason = (getattr(resp, "response_metadata", None) or {}).get("finish_reason")
+        raw_output = extract_text_content(resp.content)
         action = _validate_planned_action(raw_output)
         if action.get("type") == "wait":
             fallback_reason = "wait_intent"
@@ -378,7 +399,14 @@ def plan_node(state: GameState) -> dict:
                 "ok": False,
             }
         )
-        logger.warning("plan_node 首次输出解析失败，尝试自动修复重试: %s", first_err)
+        logger.warning(
+            "plan_node 首次输出解析失败，尝试自动修复重试: %s (finish_reason=%s, raw=%r)",
+            first_err,
+            first_finish_reason,
+            raw_output[:120],
+        )
+        repair_raw = ""
+        repair_finish_reason = None
         try:
             repair_resp = llm.bind(max_tokens=PLANNER_MAX_TOKENS).invoke(
                 [
@@ -391,7 +419,8 @@ def plan_node(state: GameState) -> dict:
                     ),
                 ]
             )
-            repair_raw = str(repair_resp.content)
+            repair_finish_reason = (getattr(repair_resp, "response_metadata", None) or {}).get("finish_reason")
+            repair_raw = extract_text_content(repair_resp.content)
             action = _validate_planned_action(repair_raw)
             if action.get("type") == "wait":
                 fallback_reason = "wait_intent"
@@ -415,12 +444,18 @@ def plan_node(state: GameState) -> dict:
                 {
                     "step": len(prior_steps) + 1,
                     "attempt": 2,
+                    "raw_output": repair_raw[:400],
                     "error": err2,
                     "fallback": "wait",
                     "ok": False,
                 }
             )
-            logger.warning("plan_node 重试校验仍失败，安全降级为 wait 动作: %s", second_err)
+            logger.warning(
+                "plan_node 重试校验仍失败，安全降级为 wait 动作: %s (finish_reason=%s, raw=%r)",
+                second_err,
+                repair_finish_reason,
+                repair_raw[:120],
+            )
         except Exception as llm_retry_err:
             err2 = str(llm_retry_err)
             fallback_used = True
@@ -481,8 +516,14 @@ def _summarize_step_result(action: dict[str, Any], result: dict[str, Any] | None
         return f"使用「{result.get('used_key_name', '')}」解锁【{result.get('target_node_name', '')}】"
     if atype == "use_item":
         return f"使用【{result.get('item_name', '')}】(HP+{result.get('healed_hp', 0)}, MP+{result.get('healed_mp', 0)})"
-    if atype in ("attack", "cast_skill"):
+    if atype == "attack":
         return f"造成伤害 {result.get('damage', 0)}，MP 消耗 {result.get('mp_cost', 0)}"
+    if atype == "cast_skill":
+        if result.get("defender_name"):
+            return f"释放【{result.get('skill_name', '技能')}】造成伤害 {result.get('damage', 0)}，MP 消耗 {result.get('mp_cost', 0)}"
+        eff_name = (result.get("applied_effect") or {}).get("name")
+        extra = f"，获得「{eff_name}」" if eff_name else ""
+        return f"释放【{result.get('skill_name', '技能')}】(HP+{result.get('healed_hp', 0)}{extra}，MP 消耗 {result.get('mp_cost', 0)})"
     if atype == "talk_npc":
         return f"与【{result.get('npc_name', '')}】对话"
     if atype == "rest":
@@ -811,7 +852,7 @@ def narrate_node(state: GameState) -> dict:
                 HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
             ]
         ):
-            delta = str(chunk.content or "")
+            delta = extract_text_content(chunk.content)
             if delta:
                 chunks.append(delta)
                 _emit_stream({"type": "narrative_delta", "delta": delta})
@@ -821,6 +862,18 @@ def narrate_node(state: GameState) -> dict:
         step_summaries = "；".join(s.get("summary", "") for s in (state.get("steps") or []) if s.get("summary"))
         story = f"【叙事模型调用失败，但规则结算已完成】{step_summaries or '本回合动作已落库'}（错误：{narr_err}）。"
         _emit_stream({"type": "narrative_delta", "delta": story})
+
+    # 回合结束后确定性提炼高信噪比长期事实记忆（零额外 LLM 延迟，异常不影响叙事返回）
+    try:
+        extract_and_store_turn_facts(
+            store,
+            action=state.get("action"),
+            result=state.get("result"),
+            snapshot=snapshot,
+            story=story,
+        )
+    except Exception as mem_err:
+        logger.warning("提炼 memory_facts 失败（已忽略）: %s", mem_err)
 
     trace = _build_and_persist_trace(state, int((time.perf_counter() - t0) * 1000))
     _emit_stream({"type": "agent_trace", "trace": trace})

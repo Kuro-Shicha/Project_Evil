@@ -66,8 +66,7 @@ def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[st
     narrative_parts: list[str] = []
     turn_rolls: list[dict] = []
     turn_changes: list[dict] = []
-    turn_action: dict | None = None
-    turn_result: dict | None = None
+    step_summaries: list[str] = []
     rule_error: str | None = None
 
     try:
@@ -80,13 +79,22 @@ def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[st
             if msg_type == "turn_result":
                 turn_rolls = chunk.get("rolls", [])
                 turn_changes = chunk.get("state_changes", [])
-                if isinstance(chunk.get("action"), dict):
-                    turn_action = chunk.get("action")
+                step_action = chunk.get("action") if isinstance(chunk.get("action"), dict) else None
                 raw_res = chunk.get("result")
-                if isinstance(raw_res, dict):
-                    turn_result = raw_res
-                    if isinstance(raw_res.get("error"), str):
-                        rule_error = raw_res["error"]
+                step_res = raw_res if isinstance(raw_res, dict) else None
+                step_err = step_res.get("error") if (step_res and isinstance(step_res.get("error"), str)) else None
+                if step_err:
+                    rule_error = step_err
+                if compact_log:
+                    step_summaries.append(
+                        _build_compact_combat_summary(
+                            user_input=user_input,
+                            action=step_action,
+                            result=step_res,
+                            state_changes=turn_changes,
+                            rule_error=step_err,
+                        )
+                    )
                 yield {
                     "event": "turn_result",
                     "data": json.dumps(
@@ -118,14 +126,14 @@ def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[st
 
         full_narrative = "".join(narrative_parts).strip()
         if compact_log:
-            summary = _build_compact_combat_summary(
-                user_input=user_input,
-                action=turn_action,
-                result=turn_result,
+            summary = " → ".join(s for s in step_summaries if s) or user_input[:28]
+            combat_log = store.append_narrative_log(
+                "combat",
+                summary,
+                rolls=turn_rolls,
                 state_changes=turn_changes,
-                rule_error=rule_error,
+                rule_error=rule_error if not step_summaries else None,
             )
-            combat_log = store.append_narrative_log("combat", summary)
             yield {
                 "event": "combat_log",
                 "data": json.dumps(combat_log, ensure_ascii=False),
