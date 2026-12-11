@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Compass, Flag, Lock, Swords } from 'lucide-vue-next'
+import { Compass, Crosshair, Flag, Lock, Swords } from 'lucide-vue-next'
 import Phaser from 'phaser'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { WorldScene } from '../game/WorldScene'
@@ -49,11 +49,11 @@ onMounted(() => {
     parent: containerRef.value,
     width: Math.round(w * dpr),
     height: Math.round(h * dpr),
-    backgroundColor: '#0e0c0a',
+    backgroundColor: '#1a1c2c',
     render: {
-      antialias: true,
-      pixelArt: false,
-      roundPixels: false,
+      antialias: false,
+      pixelArt: true,
+      roundPixels: true,
     },
     scale: {
       mode: Phaser.Scale.NONE,
@@ -89,7 +89,6 @@ watch(
       scene.renderSnapshot(snap)
     }
   },
-  { deep: true },
 )
 
 watch(
@@ -100,62 +99,79 @@ watch(
     }
   },
 )
+function focusPlayer() {
+  scene?.focusCurrentNode(false)
+}
 </script>
 
 <template>
-  <section class="relative w-full overflow-hidden bg-[#0e0c0a]">
-    <!-- 全幅 Phaser 3 游戏视口 -->
+  <section class="relative w-full overflow-hidden bg-[#1a1c2c]">
+    <!-- 全幅 Phaser 游戏视口 -->
     <div ref="containerRef" class="h-full w-full" />
 
-    <!-- 左上角悬浮任务目标条 -->
+    <!-- 左上角任务目标条 -->
     <div
       v-if="worldMeta?.goal"
       class="pointer-events-none absolute left-3.5 top-3 max-w-[70%]"
     >
       <div
-        class="inline-flex items-center gap-1.5 border border-[#c8a05a]/25 bg-[#0c0b09]/85 px-2.5 py-1 text-[11px] text-[#cfc5b4] backdrop-blur-[2px]"
+        class="inline-flex items-center gap-1.5 border-2 border-white/40 bg-[#1a1c2c] px-2.5 py-1 text-[11px] text-white"
       >
-        <Flag class="h-3 w-3 shrink-0 text-[#c8a05a]" />
+        <Flag class="h-3 w-3 shrink-0 text-[#ffec27]" />
         <span class="truncate">{{ worldMeta.goal }}</span>
       </div>
     </div>
 
-    <!-- 右上角战斗敌情警示 -->
-    <div v-if="aliveEnemyCount > 0" class="pointer-events-none absolute right-3.5 top-3">
-      <span
-        class="inline-flex items-center gap-1.5 border border-[#c2414b]/60 bg-[#2a1215]/92 px-2.5 py-1 text-[11px] font-semibold text-[#f3b2b8]"
+    <!-- 右上角战斗敌情入口 -->
+    <div v-if="aliveEnemyCount > 0" class="absolute right-3.5 top-3">
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 border-2 border-white bg-[#ff004d] px-2.5 py-1 text-[11px] font-bold text-white shadow-[4px_4px_0_#ffec27] hover:bg-[#29adff] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none"
+        @click="store.openCombatView()"
       >
-        <Swords class="h-3.5 w-3.5 text-[#e35d67]" />
-        战斗中 · 存活敌人 ×{{ aliveEnemyCount }}
-      </span>
+        <Swords class="h-3.5 w-3.5 text-white" />
+        进入战斗 · 敌人 ×{{ aliveEnemyCount }}
+      </button>
     </div>
 
     <!-- 左下角移动 / 锁定提示 -->
     <div class="pointer-events-none absolute bottom-3 left-3.5">
       <span
         v-if="!canMove && moveLockReason"
-        class="inline-flex items-center gap-1.5 border border-[#c8a05a]/50 bg-[#12100d]/92 px-2.5 py-1 text-[11px] text-[#ebcd91]"
+        class="inline-flex items-center gap-1.5 border-2 border-[#ffec27] bg-[#1a1c2c] px-2.5 py-1 text-[11px] font-bold text-[#ffec27]"
       >
-        <Lock class="h-3 w-3 shrink-0 text-[#c8a05a]" />
+        <Lock class="h-3 w-3 shrink-0 text-[#ffec27]" />
         {{ moveLockReason }}
       </span>
       <span
         v-else
-        class="inline-flex items-center gap-1.5 border border-[#e2ceae]/14 bg-[#0c0b09]/85 px-2.5 py-1 text-[11px] text-[#988e7f]"
+        class="inline-flex items-center gap-1.5 border border-[#e2ceae]/14 bg-[#0e0d0b] px-2.5 py-1 text-[11px] text-[#988e7f]"
       >
         <Compass class="h-3 w-3 text-[#c8a05a]" />
-        点击亮起节点探索移动
+        拖拽或滚轮浏览路线 · 点击相邻节点移动
       </span>
     </div>
 
-    <!-- 右下角节点图例 -->
-    <div
-      class="pointer-events-none absolute bottom-3 right-3.5 hidden items-center gap-2.5 border border-[#e2ceae]/10 bg-[#0c0b09]/80 px-2.5 py-1 text-[10px] text-[#857b6e] md:flex"
-    >
-      <span><strong class="text-[#98d8b7]">营</strong> 城镇</span>
-      <span><strong class="text-[#e7ca94]">奇</strong> 事件</span>
-      <span><strong class="text-[#f3a8ae]">战</strong> 战斗</span>
-      <span><strong class="text-[#f3a8ae]">终</strong> 终局</span>
+    <!-- 右下角：定位当前 + 节点图例 -->
+    <div class="absolute bottom-3 right-3.5 flex items-center gap-2">
+      <button
+        type="button"
+        class="inline-flex items-center gap-1 border border-[#e2ceae]/16 bg-[#0e0d0b] px-2 py-1 text-[10.5px] text-[#cfc5b4] transition hover:border-[#c8a05a]"
+        @click="focusPlayer"
+      >
+        <Crosshair class="h-3 w-3 text-[#c8a05a]" />
+        定位当前
+      </button>
+
+      <div
+        class="pointer-events-none hidden items-center gap-2.5 border border-[#e2ceae]/12 bg-[#0e0d0b] px-2.5 py-1 text-[10.5px] text-[#857b6e] md:flex"
+      >
+        <span><strong class="text-[#98d8b7]">营</strong> 城镇</span>
+        <span><strong class="text-[#ebcd91]">奇</strong> 事件</span>
+        <span><strong class="text-[#f2a6ac]">战</strong> 战斗</span>
+        <span><strong class="text-[#e35d67]">精</strong> 精英</span>
+        <span><strong class="text-[#e35d67]">终</strong> 首领</span>
+      </div>
     </div>
   </section>
 </template>

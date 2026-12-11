@@ -5,10 +5,23 @@ let keyHandler: ((e: KeyboardEvent) => void) | null = null
 </script>
 
 <script setup lang="ts">
-import { Backpack, RotateCw, Trash2 } from 'lucide-vue-next'
+import { Backpack, LayoutGrid, RotateCw, Sparkles, Trash2 } from 'lucide-vue-next'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import PixelIcon from './PixelIcon.vue'
 import { useGameStore } from '../stores/gameStore'
-import { ATTR_LABELS, RARITY_META, type PlacedItem } from '../types/game'
+import { RARITY_META, type PlacedItem } from '../types/game'
+import { formatMods } from '../utils/gameFormat'
+import {
+  RARITY_CELL_STYLES,
+  RARITY_PIXEL_BADGE,
+  buildPolyominoCells,
+  computeIconBox,
+  getItemRotation,
+  getNormalizedShape,
+  getShapeCells,
+  rotateShape,
+  type PolyominoCell,
+} from '../utils/inventoryGrid'
 
 const props = withDefaults(
   defineProps<{
@@ -25,39 +38,103 @@ const props = withDefaults(
 
 const store = useGameStore()
 const hoverCell = ref<{ x: number; y: number } | null>(null)
-const inspectedItem = ref<PlacedItem | null>(null)
+const inspectedItemId = ref<string | null>(null)
+const hoveredItemId = ref<string | null>(null)
+
+// Windows 右键风格浮层菜单状态（点击或右键物品弹出，点击空白处或按 Esc 自动收起）
+const contextMenu = ref<{
+  itemId: string
+  x: number
+  y: number
+} | null>(null)
+
+const contextMenuItem = computed(() =>
+  contextMenu.value
+    ? placedItems.value.find((p) => p.item.item_id === contextMenu.value?.itemId) ?? null
+    : null,
+)
+
+function isUsableItem(placed: PlacedItem): boolean {
+  const it = placed.item
+  return (
+    it.item_type === 'consumable' ||
+    it.item_type === 'key' ||
+    (it.heal_hp ?? 0) > 0 ||
+    (it.heal_mp ?? 0) > 0
+  )
+}
+
+function openContextMenu(e: MouseEvent, placed: PlacedItem) {
+  e.preventDefault()
+  e.stopPropagation()
+  inspectedItemId.value = placed.item.item_id
+  const menuW = 240
+  const menuH = 260
+  const x = Math.min(e.clientX + 6, Math.max(8, window.innerWidth - menuW - 8))
+  const y = Math.min(e.clientY + 6, Math.max(8, window.innerHeight - menuH - 8))
+  contextMenu.value = { itemId: placed.item.item_id, x, y }
+}
+
+function closeContextMenu() {
+  contextMenu.value = null
+}
+
+function handleGlobalClick() {
+  if (contextMenu.value) closeContextMenu()
+}
+
+function handleGlobalKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && contextMenu.value) {
+    closeContextMenu()
+  }
+}
 
 const inv = computed(() => store.snapshot?.player?.inventory ?? null)
 const cols = computed(() => inv.value?.cols ?? 6)
 const rows = computed(() => inv.value?.rows ?? 5)
 const placedItems = computed(() => inv.value?.items ?? [])
 
+const inspectedItem = computed(
+  () => placedItems.value.find((p) => p.item.item_id === inspectedItemId.value) ?? null,
+)
+
 const usedCells = computed(() =>
-  placedItems.value.reduce((acc, p) => acc + effW(p) * effH(p), 0),
+  placedItems.value.reduce((acc, p) => acc + getShapeCells(p.item, getItemRotation(p)).length, 0),
 )
 const totalCells = computed(() => cols.value * rows.value)
 
-function effW(p: PlacedItem): number {
-  return p.rotated ? p.item.height : p.item.width
+function getPlacedShapeMatrix(p: PlacedItem): number[][] {
+  return rotateShape(getNormalizedShape(p.item), getItemRotation(p))
 }
 
-function effH(p: PlacedItem): number {
-  return p.rotated ? p.item.width : p.item.height
+function placedIconBox(p: PlacedItem) {
+  const mat = getPlacedShapeMatrix(p)
+  return computeIconBox(p.x, p.y, mat[0]?.length ?? 1, mat.length, props.cellSize)
 }
 
-function canPlaceAt(x: number, y: number, w: number, h: number, ignoreId?: string): boolean {
-  if (x < 0 || y < 0 || x + w > cols.value || y + h > rows.value) return false
+function getPlacedCells(p: PlacedItem): PolyominoCell[] {
+  return buildPolyominoCells(getPlacedShapeMatrix(p), p.x, p.y)
+}
+
+function canPlaceCellsAt(
+  x: number,
+  y: number,
+  cells: Array<{ dx: number; dy: number }>,
+  ignoreId?: string,
+): boolean {
+  if (cells.length === 0) return false
+  const occupied = new Set<string>()
   for (const p of placedItems.value) {
     if (ignoreId && p.item.item_id === ignoreId) continue
-    const pw = effW(p)
-    const ph = effH(p)
-    const overlap = !(
-      x + w <= p.x ||
-      p.x + pw <= x ||
-      y + h <= p.y ||
-      p.y + ph <= y
-    )
-    if (overlap) return false
+    for (const c of getShapeCells(p.item, getItemRotation(p))) {
+      occupied.add(`${p.x + c.dx},${p.y + c.dy}`)
+    }
+  }
+  for (const c of cells) {
+    const gx = x + c.dx
+    const gy = y + c.dy
+    if (gx < 0 || gy < 0 || gx >= cols.value || gy >= rows.value) return false
+    if (occupied.has(`${gx},${gy}`)) return false
   }
   return true
 }
@@ -67,28 +144,31 @@ const previewInfo = computed(() => {
   const cell = hoverCell.value
   if (!drag || !cell) return null
 
-  const w = drag.rotated ? drag.item.height : drag.item.width
-  const h = drag.rotated ? drag.item.width : drag.item.height
+  const cells = getShapeCells(drag.item, drag.rotation)
   const ignoreId = drag.source === 'inventory' ? drag.item.item_id : undefined
-  const valid = canPlaceAt(cell.x, cell.y, w, h, ignoreId)
-  return { x: cell.x, y: cell.y, w, h, valid }
+  const valid = canPlaceCellsAt(cell.x, cell.y, cells, ignoreId)
+  const cellKeys = new Set(cells.map((c) => `${cell.x + c.dx},${cell.y + c.dy}`))
+  return { cellKeys, valid }
 })
 
 function isPreviewCell(cx: number, cy: number): 'valid' | 'invalid' | null {
   const info = previewInfo.value
   if (!info) return null
-  if (cx >= info.x && cx < info.x + info.w && cy >= info.y && cy < info.y + info.h) {
+  if (info.cellKeys.has(`${cx},${cy}`)) {
     return info.valid ? 'valid' : 'invalid'
   }
   return null
 }
 
 function handleDragStart(e: DragEvent, placed: PlacedItem) {
-  inspectedItem.value = placed
+  closeContextMenu()
+  inspectedItemId.value = placed.item.item_id
+  const rot = getItemRotation(placed)
   store.setDragging({
     source: 'inventory',
     item: placed.item,
-    rotated: placed.rotated,
+    rotation: rot,
+    rotated: rot % 2 === 1,
   })
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
@@ -113,6 +193,8 @@ async function handleCellDrop(e: DragEvent, cx: number, cy: number) {
 }
 
 onMounted(() => {
+  window.addEventListener('click', handleGlobalClick)
+  window.addEventListener('keydown', handleGlobalKeyDown)
   if (keyListenerCount === 0) {
     keyHandler = (e: KeyboardEvent) => {
       if ((e.key === 'r' || e.key === 'R') && store.draggingItem) {
@@ -126,37 +208,45 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('click', handleGlobalClick)
+  window.removeEventListener('keydown', handleGlobalKeyDown)
   keyListenerCount = Math.max(0, keyListenerCount - 1)
   if (keyListenerCount === 0 && keyHandler) {
     window.removeEventListener('keydown', keyHandler)
     keyHandler = null
   }
 })
-
-function formatMods(mods: Record<string, number>): string {
-  return Object.entries(mods)
-    .map(([k, v]) => `${ATTR_LABELS[k] ?? k}${v > 0 ? `+${v}` : v}`)
-    .join(' · ')
-}
 </script>
 
 <template>
   <div class="space-y-2.5">
     <!-- 格位容量抬头 -->
     <div class="flex items-center justify-between">
-      <span class="flex items-center gap-1.5 text-xs font-semibold text-[#dfd6c7]">
-        <Backpack class="h-3.5 w-3.5 text-[#c59f60]" />
+      <span class="flex items-center gap-1.5 text-xs font-bold text-[#1a1c2c]">
+        <Backpack class="h-3.5 w-3.5 text-[#ff004d]" />
         物品栏 ({{ cols }}×{{ rows }})
-        <span class="font-mono-rpg text-[11px] font-normal text-[#9a8f80]">
-          [已占 {{ usedCells }}/{{ totalCells }}]
+        <span class="font-mono-rpg text-[11px] font-normal text-[#1a1c2c]/60">
+          [已占 {{ usedCells }}/{{ totalCells }} 格]
         </span>
       </span>
-      <span class="text-[10.5px] text-[#857b6e]">拖拽移动 · 按 R 旋转</span>
+      <span class="flex items-center gap-2">
+        <span class="hidden text-[10.5px] text-[#1a1c2c]/60 sm:inline">异形嵌合 · 拖拽移动 · 按 R 旋转</span>
+        <button
+          type="button"
+          :disabled="placedItems.length < 2 || store.isStreaming"
+          title="按占格数自动重新装箱"
+          class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] bg-white px-2 py-0.5 text-[10.5px] font-bold text-[#1a1c2c] shadow-[2px_2px_0_#1a1c2c] hover:bg-[#29adff] hover:text-white active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-50"
+          @click="store.sortInventoryGrid()"
+        >
+          <LayoutGrid class="h-3 w-3" />
+          一键整理
+        </button>
+      </span>
     </div>
 
     <div
       v-if="store.inventoryError"
-      class="border border-[#c2414b]/50 bg-[#261215] px-2.5 py-1.5 text-[11px] text-[#f3b6bc]"
+      class="border-2 border-[#ff004d] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#ff004d]"
     >
       {{ store.inventoryError }}
     </div>
@@ -165,16 +255,16 @@ function formatMods(mods: Record<string, number>): string {
       class="flex flex-col items-center gap-3"
       :class="props.showInspector ? 'xl:flex-row xl:items-start' : ''"
     >
-      <!-- 塔科夫二维格子容器 -->
+      <!-- 二维格子容器 -->
       <div
-        class="relative shrink-0 select-none overflow-hidden border border-[#c59f60]/30 bg-[#0a0907] shadow-[inset_0_2px_10px_rgba(0,0,0,0.85)]"
+        class="relative shrink-0 select-none overflow-hidden border-4 border-[#1a1c2c] bg-[#f4f4f4]"
         :style="{
-          width: `${cols * props.cellSize}px`,
-          height: `${rows * props.cellSize}px`,
+          width: `${cols * props.cellSize + 8}px`,
+          height: `${rows * props.cellSize + 8}px`,
         }"
         @dragleave.self="hoverCell = null"
       >
-        <!-- 底层经纬网格 -->
+        <!-- 底层经纬网格（空缺凹槽直接可接收拖拽落点） -->
         <div
           class="grid"
           :style="{
@@ -186,10 +276,10 @@ function formatMods(mods: Record<string, number>): string {
             <div
               v-for="x in cols"
               :key="`${x}-${y}`"
-              class="border border-[#e0ceb1]/[0.07] transition-colors"
+              class="border border-[#1a1c2c]/10"
               :class="{
-                'bg-[#45936c]/30 border-[#67b88f]/75': isPreviewCell(x - 1, y - 1) === 'valid',
-                'bg-[#c2414b]/35 border-[#e06c75]/75': isPreviewCell(x - 1, y - 1) === 'invalid',
+                'bg-[#00e436] border-[#1a1c2c]': isPreviewCell(x - 1, y - 1) === 'valid',
+                'bg-[#ff004d] border-[#1a1c2c]': isPreviewCell(x - 1, y - 1) === 'invalid',
               }"
               @dragover="handleCellDragOver($event, x - 1, y - 1)"
               @drop="handleCellDrop($event, x - 1, y - 1)"
@@ -197,134 +287,230 @@ function formatMods(mods: Record<string, number>): string {
           </template>
         </div>
 
-        <!-- 已放置器物卡片 -->
-        <div
-          v-for="placed in placedItems"
-          :key="placed.item.item_id"
-          draggable="true"
-          class="group absolute z-10 flex cursor-grab flex-col justify-between overflow-hidden border p-1.5 shadow-md transition hover:brightness-110 active:cursor-grabbing"
-          :class="[
-            RARITY_META[placed.item.rarity].cardClass,
-            store.draggingItem?.item.item_id === placed.item.item_id
-              ? 'opacity-35 pointer-events-none'
-              : '',
-            inspectedItem?.item.item_id === placed.item.item_id
-              ? 'ring-1 ring-[#e5c78e]/70'
-              : '',
-          ]"
-          :style="{
-            left: `${placed.x * props.cellSize + 2}px`,
-            top: `${placed.y * props.cellSize + 2}px`,
-            width: `${effW(placed) * props.cellSize - 4}px`,
-            height: `${effH(placed) * props.cellSize - 4}px`,
-          }"
-          @mouseenter="inspectedItem = placed"
-          @click="inspectedItem = placed"
-          @dragstart="handleDragStart($event, placed)"
-          @dragend="handleDragEnd"
-          @dragover="handleCellDragOver($event, placed.x, placed.y)"
-          @drop="handleCellDrop($event, placed.x, placed.y)"
-        >
-          <div class="flex items-start justify-between gap-0.5">
+        <!-- 异形多格器物渲染层：仅在实占格渲染连通轮廓，空缺格完全透明穿透 -->
+        <template v-for="placed in placedItems" :key="placed.item.item_id">
+          <div
+            v-for="cell in getPlacedCells(placed)"
+            :key="`${placed.item.item_id}-${cell.dx}-${cell.dy}`"
+            draggable="true"
+            class="absolute z-10 cursor-grab active:cursor-grabbing"
+            :class="[
+              store.draggingItem?.item.item_id === placed.item.item_id
+                ? 'opacity-30 pointer-events-none'
+                : '',
+              hoveredItemId === placed.item.item_id || inspectedItemId === placed.item.item_id
+                ? 'shadow-[inset_0_0_0_2px_#ffec27]'
+                : '',
+            ]"
+            :style="{
+              left: `${cell.gx * props.cellSize}px`,
+              top: `${cell.gy * props.cellSize}px`,
+              width: `${props.cellSize}px`,
+              height: `${props.cellSize}px`,
+              backgroundColor: RARITY_CELL_STYLES[placed.item.rarity].fill,
+              color: RARITY_CELL_STYLES[placed.item.rarity].text,
+              borderTop: cell.hasTop
+                ? '1px solid rgba(26,28,44,0.15)'
+                : `2px solid ${RARITY_CELL_STYLES[placed.item.rarity].border}`,
+              borderRight: cell.hasRight
+                ? '1px solid rgba(26,28,44,0.15)'
+                : `2px solid ${RARITY_CELL_STYLES[placed.item.rarity].border}`,
+              borderBottom: cell.hasBottom
+                ? '1px solid rgba(26,28,44,0.15)'
+                : `2px solid ${RARITY_CELL_STYLES[placed.item.rarity].border}`,
+              borderLeft: cell.hasLeft
+                ? '1px solid rgba(26,28,44,0.15)'
+                : `2px solid ${RARITY_CELL_STYLES[placed.item.rarity].border}`,
+            }"
+            @mouseenter="
+              () => {
+                hoveredItemId = placed.item.item_id
+                inspectedItemId = placed.item.item_id
+              }
+            "
+            @mouseleave="hoveredItemId = hoveredItemId === placed.item.item_id ? null : hoveredItemId"
+            @click="openContextMenu($event, placed)"
+            @contextmenu="openContextMenu($event, placed)"
+            @dragstart="handleDragStart($event, placed)"
+            @dragend="handleDragEnd"
+            @dragover="handleCellDragOver($event, cell.gx, cell.gy)"
+            @drop="handleCellDrop($event, cell.gx, cell.gy)"
+          >
             <span
-              class="font-serif-rpg truncate font-bold leading-tight"
-              :class="props.compact ? 'text-[10.5px]' : 'text-[11.5px]'"
+              v-if="cell.isLabelCell"
+              class="font-serif-rpg pointer-events-none absolute inset-x-0.5 top-0.5 truncate font-bold leading-tight"
+              :class="props.compact ? 'text-[9.5px]' : 'text-[10.5px]'"
             >
               {{ placed.item.name }}
             </span>
           </div>
+        </template>
 
-          <div class="flex items-end justify-between gap-0.5">
-            <span
-              v-if="
-                Object.keys(placed.item.modifiers).length > 0 && effW(placed) * effH(placed) >= 2
-              "
-              class="font-mono-rpg truncate text-[9px] text-[#98d8b7]"
-            >
-              {{ formatMods(placed.item.modifiers) }}
-            </span>
-            <span class="font-mono-rpg ml-auto text-[9px] opacity-65">
-              {{ effW(placed) }}×{{ effH(placed) }}
-            </span>
-          </div>
-
-          <!-- 悬停操作：转向 + 弃置 -->
-          <div
-            class="absolute right-0.5 top-0.5 hidden items-center gap-0.5 border border-[#e0ceb1]/15 bg-[#0c0b09]/90 p-0.5 group-hover:flex"
-          >
-            <button
-              v-if="placed.item.width !== placed.item.height"
-              type="button"
-              title="旋转 90°"
-              class="p-0.5 text-[#cfc5b4] hover:bg-[#c59f60]/25 hover:text-[#f3e5c8]"
-              @click.stop="
-                store.rotatePlacedItem(placed.item.item_id, placed.x, placed.y, placed.rotated)
-              "
-            >
-              <RotateCw class="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              title="删除物品"
-              class="p-0.5 text-[#cfc5b4] hover:bg-[#c2414b]/30 hover:text-[#f4b6bc]"
-              @click.stop="
-                () => {
-                  if (inspectedItem?.item.item_id === placed.item.item_id) inspectedItem = null
-                  store.deleteItem(placed.item.item_id)
-                }
-              "
-            >
-              <Trash2 class="h-3 w-3" />
-            </button>
-          </div>
+        <!-- 8-bit 像素图标层：居中覆盖物品外接框，不拦截拖拽 -->
+        <div
+          v-for="placed in placedItems"
+          :key="`icon-${placed.item.item_id}`"
+          class="pointer-events-none absolute z-20 flex items-center justify-center pt-2.5"
+          :class="
+            store.draggingItem?.item.item_id === placed.item.item_id ? 'opacity-30' : ''
+          "
+          :style="{
+            left: `${placedIconBox(placed).left}px`,
+            top: `${placedIconBox(placed).top}px`,
+            width: `${placedIconBox(placed).width}px`,
+            height: `${placedIconBox(placed).height}px`,
+          }"
+        >
+          <PixelIcon :icon="placed.item.icon" :size="placedIconBox(placed).size" />
         </div>
       </div>
 
-      <!-- 物品详情面板（悬停或点击即时预览） -->
+      <!-- 物品详情与快捷操作面板（悬停或点击即时预览） -->
       <div
         v-if="props.showInspector"
-        class="crpg-inset flex min-h-[110px] w-full flex-col justify-between p-2.5 xl:h-[180px] xl:w-[164px] xl:shrink-0"
+        class="crpg-inset flex min-h-[120px] w-full flex-col justify-between p-2.5 xl:h-[180px] xl:w-[172px] xl:shrink-0"
       >
         <template v-if="inspectedItem">
           <div class="space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-1.5">
-              <span class="font-serif-rpg text-sm font-bold text-[#f0e5d1]">
-                {{ inspectedItem.item.name }}
+            <div class="flex flex-wrap items-center justify-between gap-1">
+              <span class="flex min-w-0 items-center gap-1.5">
+                <PixelIcon :icon="inspectedItem.item.icon" :size="24" class="shrink-0" />
+                <span class="font-serif-rpg truncate text-sm font-bold text-[#1a1c2c]">
+                  {{ inspectedItem.item.name }}
+                </span>
               </span>
               <span
-                class="px-1.5 py-0.5 text-[10px] font-medium"
-                :class="RARITY_META[inspectedItem.item.rarity].badgeClass"
+                class="px-1.5 py-0.5 text-[10px] font-bold"
+                :class="RARITY_PIXEL_BADGE[inspectedItem.item.rarity]"
               >
                 {{ RARITY_META[inspectedItem.item.rarity].label }}
               </span>
             </div>
-            <p class="text-xs leading-relaxed text-[#a89d8e]">
+            <p class="line-clamp-3 text-[11px] leading-relaxed text-[#1a1c2c]/60">
               {{ inspectedItem.item.description || '暂无描述。' }}
             </p>
           </div>
 
-          <div class="mt-3 space-y-1.5 border-t border-[#e0ceb1]/10 pt-2">
+          <div class="mt-2 space-y-1.5 border-t-2 border-[#1a1c2c]/20 pt-2">
             <div
               v-if="Object.keys(inspectedItem.item.modifiers).length > 0"
-              class="font-mono-rpg text-[11px] text-[#98d8b7]"
+              class="font-mono-rpg inline-block bg-[#00e436] px-1 text-[10.5px] font-bold text-[#1a1c2c]"
             >
               效果：{{ formatMods(inspectedItem.item.modifiers) }}
             </div>
-            <div class="font-mono-rpg flex items-center justify-between text-[10.5px] text-[#7c7265]">
-              <span>尺寸 {{ effW(inspectedItem) }}×{{ effH(inspectedItem) }} 格</span>
-              <span>位置 ({{ inspectedItem.x + 1 }}, {{ inspectedItem.y + 1 }})</span>
+            <div class="font-mono-rpg flex items-center justify-between text-[10px] text-[#1a1c2c]/60">
+              <span>占 {{ getShapeCells(inspectedItem.item, getItemRotation(inspectedItem)).length }} 格</span>
+              <span>点击物品弹出操作菜单</span>
             </div>
           </div>
         </template>
 
         <div
           v-else
-          class="flex h-full flex-col items-center justify-center py-6 text-center text-xs text-[#6e6559]"
+          class="flex h-full flex-col items-center justify-center py-6 text-center text-xs text-[#1a1c2c]/45"
         >
-          <span>悬停或点击物品</span>
-          <span class="mt-0.5 text-[11px] text-[#574f45]">查看详情与属性加成</span>
+          <span>悬停查看详情</span>
+          <span class="mt-0.5 text-[11px] text-[#1a1c2c]/45">点击或右键物品展开操作菜单</span>
         </div>
       </div>
     </div>
+
+    <!-- Windows 右键风格浮层操作菜单 -->
+    <Teleport to="body">
+      <div
+        v-if="contextMenu && contextMenuItem"
+        class="fixed z-[80] w-[236px] border-4 border-[#1a1c2c] bg-white py-1 shadow-[4px_4px_0_#1a1c2c]"
+        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+        @click.stop
+        @contextmenu.prevent
+      >
+        <div class="space-y-1.5 border-b-2 border-[#1a1c2c]/20 px-3 py-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex min-w-0 items-center gap-1.5">
+              <PixelIcon :icon="contextMenuItem.item.icon" :size="20" class="shrink-0" />
+              <span class="font-serif-rpg truncate text-xs font-bold text-[#1a1c2c]">
+                {{ contextMenuItem.item.name }}
+              </span>
+            </span>
+            <span
+              class="shrink-0 px-1.5 py-0.5 text-[9.5px] font-bold"
+              :class="RARITY_PIXEL_BADGE[contextMenuItem.item.rarity]"
+            >
+              {{ RARITY_META[contextMenuItem.item.rarity].label }}
+            </span>
+          </div>
+          <p class="text-[11px] leading-relaxed text-[#1a1c2c]/60">
+            {{ contextMenuItem.item.description || '暂无描述。' }}
+          </p>
+          <div
+            v-if="Object.keys(contextMenuItem.item.modifiers).length > 0"
+            class="font-mono-rpg inline-block bg-[#00e436] px-1 text-[10.5px] font-bold text-[#1a1c2c]"
+          >
+            加成：{{ formatMods(contextMenuItem.item.modifiers) }}
+          </div>
+          <div
+            v-if="(contextMenuItem.item.heal_hp ?? 0) > 0 || (contextMenuItem.item.heal_mp ?? 0) > 0"
+            class="font-mono-rpg inline-block bg-[#29adff] px-1 text-[10.5px] font-bold text-[#1a1c2c]"
+          >
+            恢复：
+            <span v-if="(contextMenuItem.item.heal_hp ?? 0) > 0">HP +{{ contextMenuItem.item.heal_hp }} </span>
+            <span v-if="(contextMenuItem.item.heal_mp ?? 0) > 0">MP +{{ contextMenuItem.item.heal_mp }}</span>
+          </div>
+          <div class="font-mono-rpg flex items-center justify-between text-[10px] text-[#1a1c2c]/60">
+            <span>占 {{ getShapeCells(contextMenuItem.item, getItemRotation(contextMenuItem)).length }} 格</span>
+            <span>位置 ({{ contextMenuItem.x + 1 }}, {{ contextMenuItem.y + 1 }})</span>
+          </div>
+        </div>
+
+        <button
+          v-if="isUsableItem(contextMenuItem)"
+          type="button"
+          class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-bold text-[#1a1c2c] hover:bg-[#00e436]"
+          @click="
+            () => {
+              const id = contextMenuItem!.item.item_id
+              closeContextMenu()
+              store.useItem(id)
+            }
+          "
+        >
+          <Sparkles class="h-3.5 w-3.5 text-[#1a1c2c]" />
+          使用物品
+        </button>
+
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-bold text-[#1a1c2c] hover:bg-[#ffec27]"
+          @click="
+            () => {
+              const cur = contextMenuItem!
+              closeContextMenu()
+              store.rotatePlacedItem(cur.item.item_id, cur.x, cur.y, getItemRotation(cur))
+            }
+          "
+        >
+          <RotateCw class="h-3.5 w-3.5 text-[#1a1c2c]" />
+          顺时针旋转 90°
+        </button>
+
+        <div class="my-1 border-t-2 border-[#1a1c2c]/20" />
+
+        <button
+          type="button"
+          class="group flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-bold text-[#ff004d] hover:bg-[#ff004d] hover:text-white"
+          @click="
+            () => {
+              const id = contextMenuItem!.item.item_id
+              closeContextMenu()
+              if (inspectedItemId === id) inspectedItemId = null
+              store.deleteItem(id)
+            }
+          "
+        >
+          <Trash2 class="h-3.5 w-3.5 text-[#ff004d] group-hover:text-white" />
+          丢弃物品
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
