@@ -255,6 +255,9 @@ def run_evaluation(mode: str = "offline", label: str | None = None, dataset_path
                     def __init__(self, action_obj: dict[str, Any]):
                         self._action_json = json.dumps(action_obj, ensure_ascii=False)
 
+                    def bind(self, **_kwargs):
+                        return self
+
                     def invoke(self, _messages):
                         return SimpleNamespace(content=self._action_json)
 

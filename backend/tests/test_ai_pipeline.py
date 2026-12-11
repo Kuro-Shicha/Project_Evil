@@ -43,6 +43,9 @@ def test_plan_node_retries_invalid_json_and_falls_back_to_wait(tmp_path: Path):
         def __init__(self, responses: list[str]):
             self._responses = iter(responses)
 
+        def bind(self, **_kwargs):
+            return self
+
         def invoke(self, _messages):
             return SimpleNamespace(content=next(self._responses))
 
@@ -108,3 +111,42 @@ def test_stream_turn_persists_history_and_does_not_block_done_on_suggestions(tmp
     assert len(logs) == 2
     assert logs[0]["role"] == "player" and logs[0]["text"] == "发呆"
     assert logs[1]["role"] == "dm" and logs[1]["text"] == "壁炉火光摇曳。"
+
+
+def test_stream_turn_compact_log_streams_ai_and_persists_minimal_combat_record(tmp_path: Path):
+    store, svc = _make_env(tmp_path)
+
+    def _fake_combat_stream(_inputs, stream_mode="custom"):
+        yield {
+            "type": "turn_result",
+            "action": {"type": "attack", "attr_name": "strength"},
+            "rolls": [{"attr_name": "strength", "base_roll": 18, "final_value": 23, "outcome": "success"}],
+            "state_changes": [{"scope": "entity", "entity_id": "enemy_goblin", "entity_name": "哥布林", "field": "hp", "before": 30, "after": 12, "delta": -18}],
+            "result": {
+                "defender_id": "enemy_goblin",
+                "defender_name": "哥布林",
+                "attr_name": "strength",
+                "player_acted": True,
+                "damage": 18,
+                "attack_result": {"outcome": "success"},
+                "defender_is_alive": True,
+                "enemy_turns": [{"attacker_name": "哥布林", "damage": 7}],
+            },
+        }
+        yield {"type": "narrative_delta", "delta": "你挥剑劈开哥布林的盾牌，它踉跄反击。"}
+
+    with (
+        patch.object(chat_api, "store", store),
+        patch.object(chat_api, "service", svc),
+        patch.object(chat_api.graph, "stream", side_effect=_fake_combat_stream),
+    ):
+        events = list(chat_api._stream_turn("绕后劈砍哥布林", compact_log=True))
+
+    event_names = [e["event"] for e in events]
+    assert event_names == ["turn_result", "narrative_delta", "combat_log", "snapshot", "done"]
+
+    logs = store.list_narrative_logs()
+    assert len(logs) == 1
+    assert logs[0]["role"] == "combat"
+    assert "力量攻击「哥布林」成功 -18HP" in logs[0]["text"]
+    assert "哥布林 -7HP" in logs[0]["text"]

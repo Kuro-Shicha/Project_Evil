@@ -27,6 +27,9 @@ def test_trace_distinguishes_wait_vs_validation_fallback_vs_model_error(tmp_path
             self._responses = iter(responses)
             self._raise_err = raise_err
 
+        def bind(self, **_kwargs):
+            return self
+
         def invoke(self, _messages):
             if self._raise_err is not None:
                 raise self._raise_err
@@ -115,6 +118,9 @@ def test_bounded_multistep_executes_safe_chain_and_pauses_on_combat_confirmation
     class _ChainLLM:
         def __init__(self, responses: list[dict]):
             self._iter = iter(responses)
+
+        def bind(self, **_kwargs):
+            return self
 
         def invoke(self, _messages):
             return SimpleNamespace(content=json.dumps(next(self._iter), ensure_ascii=False))

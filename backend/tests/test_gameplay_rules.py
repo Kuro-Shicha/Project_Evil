@@ -576,3 +576,272 @@ def test_mp_skills_work_in_and_out_of_combat(tmp_path: Path):
     assert len(snap_after["player"]["skills"]) == MAX_PLAYER_SKILLS
     assert any(s["skill_id"] == new_sid for s in snap_after["player"]["skills"])
     assert snap_after["player"]["pending_skills"] == []
+
+
+def test_polyomino_item_shapes_interlock_and_4way_rotation(tmp_path: Path):
+    store, svc = _make_service(tmp_path)
+    svc.init_world(world_id="dark_forest")
+
+    # L 形战斧：占据 (0,0), (0,1), (1,1)，空缺凹槽在 (1,0)
+    l_axe = Item(
+        item_id="item_l_axe",
+        name="弯柄战斧",
+        rarity="rare",
+        shape=[[1, 0], [1, 1]],
+        modifiers={"strength": 6},
+    )
+    # 1x1 药瓶正好可以嵌入 L 形战斧的 (1,0) 凹槽！
+    gem = Item(
+        item_id="item_gem",
+        name="红宝石",
+        rarity="common",
+        shape=[[1]],
+        modifiers={"fortune": 3},
+    )
+    player = store.get_entity("player_1")
+    assert player is not None
+    player.inventory.pending_loot = [l_axe, gem]
+    store.save_entity(player)
+
+    # 放入 L 形战斧在 (0, 0)
+    svc.loot_place_item("item_l_axe", x=0, y=0, rotation=0)
+    # 将 1x1 宝石精准嵌入 L 形的空缺凹槽 (1, 0) —— 必须成功！
+    svc.loot_place_item("item_gem", x=1, y=0, rotation=0)
+
+    # 旋转 L 形战斧到 rotation=1（顺时针90°：[[1,1],[1,0]]，会占据 (1,0) 与宝石冲突）应被拦截
+    with pytest.raises(ValueError, match="重叠"):
+        svc.move_inventory_item("item_l_axe", x=0, y=0, rotation=1)
+
+    # 将 L 形战斧移动到 (2, 0) 并旋转到 rotation=2（180°：[[1,1],[0,1]]）成功
+    snap = svc.move_inventory_item("item_l_axe", x=2, y=0, rotation=2)
+    placed_axe = next(
+        p for p in snap["player"]["inventory"]["items"] if p["item"]["item_id"] == "item_l_axe"
+    )
+    assert placed_axe["rotation"] == 2
+    assert placed_axe["x"] == 2 and placed_axe["y"] == 0
+    store.engine.dispose()
+
+
+def test_direct_combat_api_persists_minimal_combat_log(tmp_path: Path):
+    from app.api import game as game_api
+
+    store, svc = _make_service(tmp_path)
+    svc.init_world(world_id="dark_forest")
+    for nid in ("node_1", "node_2"):
+        node = store.get_node(nid)
+        assert node is not None
+        node.event_resolved = True
+        store.save_node(node)
+        if nid == "node_1":
+            svc.move_to("node_2")
+    svc.move_to("node_3")
+
+    with (
+        patch.object(game_api, "service", svc),
+        patch.object(game_api, "store", store),
+        patch.object(svc, "_choose_enemy_intent", return_value="power_attack"),
+        patch(
+            "app.services.game_services.roll_check",
+            return_value={
+                "attr_value": 45,
+                "difficulty": 5,
+                "base_roll": 18,
+                "extra_dice": [],
+                "extra_rolls": [],
+                "combos": [],
+                "combo_bonus": 0,
+                "final_value": 23,
+                "outcome": CheckOutcome.SUCCESS,
+            },
+        ),
+    ):
+        resp = game_api.combat_attack(
+            game_api.CombatAttackRequest(target_id="enemy_goblin", attr_name="strength")
+        )
+
+    assert resp["result"]["damage"] > 0
+    assert len(resp["rolls"]) >= 1
+    assert len(resp["state_changes"]) >= 1
+    assert resp["combat_log"]["role"] == "combat"
+    assert "力量攻击" in resp["combat_log"]["text"]
+
+    history = store.list_narrative_logs()
+    assert any(h["role"] == "combat" and h["text"] == resp["combat_log"]["text"] for h in history)
+    store.engine.dispose()
+
+
+def test_sort_inventory_packs_by_size_desc_and_is_deterministic(tmp_path: Path):
+    store, svc = _make_service(tmp_path)
+    svc.init_world(world_id="dark_forest")
+
+    axe = Item(item_id="item_a", name="弯柄战斧", rarity="rare", shape=[[1, 0], [1, 1]])
+    bar = Item(item_id="item_b", name="短铁条", shape=[[1, 1]])
+    gem = Item(item_id="item_c", name="红宝石", shape=[[1]])
+    player = store.get_entity("player_1")
+    assert player is not None
+    player.inventory.items = [
+        PlacedItem(item=axe, x=4, y=3),
+        PlacedItem(item=bar, x=0, y=4),
+        PlacedItem(item=gem, x=5, y=0),
+    ]
+    store.save_entity(player)
+
+    snap = svc.sort_inventory()
+    items = {p["item"]["item_id"]: p for p in snap["player"]["inventory"]["items"]}
+    assert len(items) == 3
+    # 占格数降序 first-fit：3格斧头锚定左上，2格铁条嵌入其凹槽行，1格宝石随后
+    assert (items["item_a"]["x"], items["item_a"]["y"]) == (0, 0)
+    assert (items["item_b"]["x"], items["item_b"]["y"]) == (1, 0)
+    assert (items["item_c"]["x"], items["item_c"]["y"]) == (3, 0)
+
+    occupied: set[tuple[int, int]] = set()
+    for p in snap["player"]["inventory"]["items"]:
+        it = Item(**p["item"])
+        for dx, dy in it.get_cells(p["rotation"]):
+            cell = (p["x"] + dx, p["y"] + dy)
+            assert cell not in occupied
+            occupied.add(cell)
+    assert len(occupied) == 6
+
+    # 幂等：再次整理布局不变
+    snap2 = svc.sort_inventory()
+    items2 = {p["item"]["item_id"]: p for p in snap2["player"]["inventory"]["items"]}
+    for iid, p in items.items():
+        assert (items2[iid]["x"], items2[iid]["y"], items2[iid]["rotation"]) == (
+            p["x"], p["y"], p["rotation"]
+        )
+
+    # 单件物品不产生无意义的版本提交
+    svc.delete_inventory_item("item_b")
+    svc.delete_inventory_item("item_c")
+    before = svc.get_snapshot()["world"]["version"]
+    svc.sort_inventory()
+    assert svc.get_snapshot()["world"]["version"] == before
+    store.engine.dispose()
+
+
+def test_item_pixel_icon_validated_clamped_and_fallback():
+    from app.core.pixel_icons import pick_fallback_icon, sanitize_icon
+
+    # 无图标旧物品：按名称关键词回退（斧→blade，钥匙→key）
+    axe = Item(item_id="i1", name="缺口战斧", shape=[[1]])
+    assert axe.icon == pick_fallback_icon("缺口战斧")
+    key = Item(item_id="i2", name="旧铜钥匙", item_type="key", key_tag="gate", shape=[[1]])
+    assert key.icon == pick_fallback_icon("旧铜钥匙", item_type="key", key_tag="gate")
+
+    # 合法自定义图标原样保留
+    custom = [[0] * 8 for _ in range(8)]
+    for i in range(4):
+        custom[i][i] = 3
+    kept = Item(item_id="i3", name="奇异核心", shape=[[1]], icon=custom)
+    assert kept.icon == custom
+
+    # 越界色值钳位到 0-6，尺寸补齐到 8×8
+    dirty = [[9, 9, 9, 9]]
+    fixed = sanitize_icon(dirty, name="奇异核心")
+    assert len(fixed) == 8 and all(len(r) == 8 for r in fixed)
+    assert fixed[0][:4] == [6, 6, 6, 6]
+
+    # 过空/非法输入回退兜底库
+    assert sanitize_icon([[0, 0], [0, 1]], name="锈铁枪") == pick_fallback_icon("锈铁枪")
+    assert sanitize_icon("not-a-matrix", name="锈铁枪") == pick_fallback_icon("锈铁枪")
+
+
+def test_item_icon_compact_string_encoding():
+    from app.core.item_generator import _sanitize_item
+    from app.core.pixel_icons import sanitize_icon
+
+    solid = [[1] * 8 for _ in range(8)]
+    # 64 字符串 / 8 行字符串 / 带换行分隔均可解析
+    assert sanitize_icon("1" * 64, name="x") == solid
+    assert sanitize_icon(["11111111"] * 8, name="x") == solid
+    assert sanitize_icon("11111111\n" * 8, name="x") == solid
+    # 非数字字符按透明处理，长度不足补 0
+    parsed = sanitize_icon("3333" + "0" * 60, name="x")
+    assert parsed[0][:4] == [3, 3, 3, 3]
+
+    # 生成器端到端：字符串图标经钳位后落到 Item 上
+    it = _sanitize_item({"name": "锈铁枪", "icon": "3" * 64}, "common")
+    assert it.icon == [[3] * 8 for _ in range(8)]
+
+
+def test_expedition_routes_consequential_events_and_resources(tmp_path: Path):
+    from app.core.map_generator import generate_layered_map_skeleton
+    from app.core.models import MapGenConfig, NodeType
+
+    # 1. 长路线（14 层，30~50 节点）且每层具备路线差异与精英高风险高回报节点
+    cfg = MapGenConfig(num_layers=14, min_nodes_per_layer=3, max_nodes_per_layer=4)
+    nodes, _, start_id = generate_layered_map_skeleton(map_config=cfg)
+    assert start_id == "node_start"
+    assert 30 <= len(nodes) <= 55
+    assert any(n.risk_level == "elite" and n.reward_hint == "rare_loot" and n.supply_cost == 2 for n in nodes)
+
+    by_layer: dict[int, list] = {}
+    for n in nodes:
+        by_layer.setdefault(n.layer, []).append(n)
+    for mid in range(1, 13):
+        assert len({n.node_type for n in by_layer[mid]}) >= 2
+
+    # 2. 城镇有限整备 + 补给/压力系统 + 事件有后果选择（失败即结束，不可无限重掷）
+    store, svc = _make_service(tmp_path)
+    snap = svc.init_world(world_id="dark_forest", use_random_map=True, map_config=MapGenConfig(num_layers=6))
+    assert snap["current_node"]["active_event"]["event_type"] == "rest"
+    assert snap["player"]["supplies"] == 8
+    assert snap["player"]["stress"] == 0
+
+    # 城镇执行 1 次补给 + 结束整备
+    r1 = svc.town_action("resupply")
+    assert r1["supplies_delta"] == 4
+    assert r1["remaining_services"] == 1
+    r2 = svc.town_action("leave_town")
+    assert r2["action_type"] == "leave_town"
+
+    # 找一个第 1 层的事件节点或移动到一个节点验证补给消耗
+    first_nb = svc.get_snapshot()["neighbors"][0]
+    sup_before = store.get_entity("player_1").supplies  # type: ignore[union-attr]
+    svc.move_to(first_nb["node_id"])
+    p_after = store.get_entity("player_1")
+    assert p_after is not None
+    assert p_after.supplies == sup_before - first_nb["supply_cost"]
+
+    # 高压力 >= 60 对有效意志/运气施加透明惩罚
+    p_after.stress = 65
+    eff = p_after.get_effective_attributes()
+    assert eff.will == p_after.attributes.will - 5
+    assert eff.fortune == p_after.attributes.fortune - 5
+
+    # 验证遭遇事件结构化方案：失败后立即结算，不能原样重掷
+    cur_node = store.get_node(svc.get_snapshot()["current_node"]["node_id"])
+    assert cur_node is not None
+    cur_node.node_type = NodeType.EVENT
+    cur_node.active_event = None
+    cur_node.event_resolved = False
+    evt, _ = svc._prepare_node_event(cur_node, all_entities={"player_1": p_after})
+    assert evt is not None and evt.event_type == EventType.ENCOUNTER
+    assert len(evt.choices) == 3
+    store.save_node(cur_node)
+    store.save_entity(p_after)
+
+    check_choice = next(c for c in evt.choices if c.choice_type == "check")
+    with patch(
+        "app.services.game_services.roll_check",
+        return_value={
+            "attr_value": 40,
+            "difficulty": 5,
+            "base_roll": 88,
+            "extra_dice": [],
+            "extra_rolls": [],
+            "combos": [],
+            "combo_bonus": 0,
+            "final_value": 93,
+            "outcome": CheckOutcome.FAILURE,
+        },
+    ):
+        res = svc.resolve_event_choice(check_choice.choice_id)
+
+    assert res["is_success"] is False
+    assert res["event_resolved"] is True
+    assert res["stress_delta"] > 0
+    with pytest.raises(ValueError, match="已结束"):
+        svc.resolve_event_choice(check_choice.choice_id)
+    store.engine.dispose()
