@@ -39,10 +39,10 @@ def diff_snapshots(before: dict[str, Any], after: dict[str, Any]) -> list[dict[s
         a_ent = a_entities[eid]
         name = a_ent.get("name", eid)
 
-        # 数值字段：hp / mp
-        for field in ("hp", "mp"):
+        # 数值字段：hp / mp / supplies / stress
+        for field in ("hp", "mp", "supplies", "stress"):
             old_val, new_val = b_ent.get(field), a_ent.get(field)
-            if old_val != new_val:
+            if old_val is not None and new_val is not None and old_val != new_val:
                 changes.append(
                     {
                         "scope": "entity",

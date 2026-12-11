@@ -7,6 +7,7 @@ from app.core.dice import roll_check
 from app.core.map_generator import generate_layered_map_skeleton
 from app.core.models import (
     Attributes,
+    DEFAULT_ALLOCATION,
     Entity,
     EventType,
     InventoryGrid,
@@ -19,32 +20,21 @@ from app.core.models import (
 from app.core.world_loader import load_world_template
 from app.database.store import GameStore
 from app.services.combat_service import (
-    COMBAT_ATTACK_ATTRS,
     SPELL_MP_COST,
     CombatMixin,
 )
-from app.services.event_service import (
-    NODE_EVENT_WEIGHTS,
-    RANDOM_EVENT_TEMPLATES,
-    RISK_HP_PENALTY,
-    VALID_ATTRS,
-    EventMixin,
-)
+from app.services.event_service import EventMixin
 from app.services.inventory_service import InventoryMixin
+from app.services.skill_service import SkillMixin
 
 __all__ = [
-    "COMBAT_ATTACK_ATTRS",
     "GameService",
-    "NODE_EVENT_WEIGHTS",
-    "RANDOM_EVENT_TEMPLATES",
-    "RISK_HP_PENALTY",
     "SPELL_MP_COST",
-    "VALID_ATTRS",
 ]
 
 
-class GameService(CombatMixin, EventMixin, InventoryMixin):
-    """游戏核心规则门面：组合战斗、事件与背包模块，统一提供原子提交与并发保护"""
+class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
+    """游戏核心规则门面：组合技能、战斗、事件与背包模块，统一提供原子提交与并发保护"""
 
     def __init__(self, store: GameStore, llm_provider: Callable[[], Any] | None = None):
         self.store = store
@@ -54,6 +44,67 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
     @staticmethod
     def _roll_check(*args: Any, **kwargs: Any) -> dict:
         return roll_check(*args, **kwargs)
+
+    def _load_node_enemies(self, node: MapNode) -> dict[str, Entity]:
+        """加载指定节点上所有存在的敌人实体映射"""
+        enemy_map: dict[str, Entity] = {}
+        for eid in node.enemy_ids:
+            ent = self.store.get_entity(eid)
+            if ent is not None:
+                enemy_map[eid] = ent
+        return enemy_map
+
+    @staticmethod
+    def _cleanse_first_negative_status(entity: Entity) -> str | None:
+        """驱散实体身上的第一个负面状态并返回其名称"""
+        neg_idx = next(
+            (
+                idx
+                for idx, ef in enumerate(entity.status_effects)
+                if any(v < 0 for v in ef.modifier.values())
+            ),
+            None,
+        )
+        if neg_idx is not None:
+            return entity.status_effects.pop(neg_idx).name
+        return None
+
+    @staticmethod
+    def _build_updated_meta(
+        world: dict[str, Any], player: Entity, victory_now: bool
+    ) -> dict[str, Any]:
+        """根据玩家生死与通关判定生成更新后的 world.meta"""
+        updated_meta = dict(world.get("meta") or {})
+        if not player.is_alive:
+            updated_meta["game_status"] = "defeat"
+        elif victory_now:
+            updated_meta["game_status"] = "victory"
+        return updated_meta
+
+    @staticmethod
+    def _append_victory_event(
+        events_to_append: list[tuple[int, str, dict[str, Any]]],
+        version: int,
+        victory_now: bool,
+        player: Entity,
+        current_node: MapNode,
+        updated_meta: dict[str, Any],
+    ) -> int:
+        """若本回合达成通关，则递增版本号并追加 game_victory 事件"""
+        if victory_now:
+            version += 1
+            events_to_append.append(
+                (
+                    version,
+                    "game_victory",
+                    {
+                        "player_id": player.entity_id,
+                        "boss_node_id": current_node.node_id,
+                        "goal": updated_meta.get("goal", ""),
+                    },
+                )
+            )
+        return version
 
     @staticmethod
     def _determine_risk_level(event_type: EventType, difficulty: int) -> str:
@@ -161,14 +212,7 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
         """从世界观配置初始化全新一局游戏（支持玩家自定义地图层数、每层节点数、节点权重与敌人强度）"""
         with self._lock:
             tpl = load_world_template(world_id)
-            alloc = allocation or {
-                "strength": 15,
-                "dexterity": 15,
-                "intelligence": 10,
-                "fortune": 10,
-                "will": 5,
-                "tolerance": 5,
-            }
+            alloc = allocation or dict(DEFAULT_ALLOCATION)
             attrs = Attributes.from_player_allocation(**alloc)
             max_hp, max_mp = calculate_derived_vitals(attrs)
 
@@ -291,6 +335,10 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
                             "node_id": nid,
                             "node_name": all_nodes[nid].node_name,
                             "node_type": all_nodes[nid].node_type.value,
+                            "risk_level": all_nodes[nid].risk_level,
+                            "reward_hint": all_nodes[nid].reward_hint,
+                            "supply_cost": all_nodes[nid].supply_cost,
+                            "special_tag": all_nodes[nid].special_tag,
                             "visited": all_nodes[nid].visited,
                             "is_boss_node": all_nodes[nid].is_boss_node,
                             "is_locked": all_nodes[nid].is_locked,
@@ -311,6 +359,10 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
                 "node_name": n.node_name,
                 "node_type": n.node_type.value,
                 "difficulty": n.difficulty,
+                "risk_level": n.risk_level,
+                "reward_hint": n.reward_hint,
+                "supply_cost": n.supply_cost,
+                "special_tag": n.special_tag,
                 "neighbor_nodes": n.neighbor_nodes,
                 "visited": n.visited,
                 "event_resolved": n.event_resolved,
@@ -383,6 +435,35 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
             expected_version = world["version"]
             move_version = expected_version + 1
 
+            # 远征补给与压力消耗（可见、可规划的路线代价，不再只靠突发扣血）
+            travel_cost = target_node.supply_cost if is_first_visit else (1 if target_node.supply_cost > 0 else 0)
+            supplies_before = player.supplies
+            stress_before = player.stress
+            hp_before = player.hp
+            starvation_attrition = False
+
+            if travel_cost > 0:
+                if player.supplies >= travel_cost:
+                    player.supplies -= travel_cost
+                else:
+                    player.supplies = 0
+                    starvation_attrition = True
+                    player.stress = min(player.max_stress, player.stress + 12)
+                    if player.hp > 1:
+                        player.hp = max(1, player.hp - 6)
+
+            if is_first_visit:
+                if target_node.is_boss_node or target_node.risk_level == "boss":
+                    player.stress = min(player.max_stress, player.stress + 10)
+                elif target_node.risk_level == "elite" or target_node.special_tag == "elite":
+                    player.stress = min(player.max_stress, player.stress + 6)
+
+            player_resources_changed = (
+                player.supplies != supplies_before
+                or player.stress != stress_before
+                or player.hp != hp_before
+            )
+
             world_meta = world.get("meta") or {}
             genre = world_meta.get("genre", "暗黑奇幻")
             triggered_event, spawned_entities = self._prepare_node_event(
@@ -403,6 +484,9 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
                         "to_type": target_node.node_type.value,
                         "is_first_visit": is_first_visit,
                         "action_count": new_action_count,
+                        "supply_spent": supplies_before - player.supplies,
+                        "stress_delta": player.stress - stress_before,
+                        "starvation_attrition": starvation_attrition,
                         "triggered_event": (
                             triggered_event.model_dump(mode="json") if triggered_event else None
                         ),
@@ -412,7 +496,7 @@ class GameService(CombatMixin, EventMixin, InventoryMixin):
 
             new_version = move_version
             entities_to_save: list[Entity] = list(spawned_entities)
-            if effects_changed:
+            if effects_changed or player_resources_changed:
                 entities_to_save.append(player)
 
             bonus_dice_event = self._maybe_roll_bonus_dice(

@@ -3,61 +3,23 @@ from typing import Any
 import uuid
 
 from app.core.dice import CheckOutcome
+from app.core.event_templates import ENCOUNTER_SCENARIOS, RANDOM_EVENT_TEMPLATES
 from app.core.models import (
     Attributes,
     Entity,
+    EventChoice,
     EventType,
     MapNode,
     NodeEvent,
     NodeType,
     StatusEffect,
+    VALID_ATTRS,
 )
 from app.core.node_renderer import (
     fallback_node_description,
     fallback_node_name,
     render_node_content_via_llm,
 )
-
-
-VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
-
-# 节点类型仅决定到达该节点时，不同随机事件类型的生成概率
-NODE_EVENT_WEIGHTS: dict[NodeType, dict[EventType, float]] = {
-    NodeType.TOWN: {
-        EventType.REST: 0.70,
-        EventType.ENCOUNTER: 0.25,
-        EventType.COMBAT: 0.05,
-    },
-    NodeType.EVENT: {
-        EventType.ENCOUNTER: 0.65,
-        EventType.COMBAT: 0.25,
-        EventType.REST: 0.10,
-    },
-    NodeType.COMBAT: {
-        EventType.COMBAT: 0.75,
-        EventType.ENCOUNTER: 0.20,
-        EventType.REST: 0.05,
-    },
-}
-
-RANDOM_EVENT_TEMPLATES: dict[EventType, list[tuple[str, str]]] = {
-    EventType.REST: [
-        ("安全休整", "周围暂时没有迫近的威胁，有一处可供喘息的落脚点，你可以休整恢复状态，或顺手搜寻附近。"),
-        ("路边补给", "角落里留着前人遗落的补给与余温尚存的火堆，适合整备恢复后再出发。"),
-        ("短暂安宁", "这里风平浪静，你可以趁机包扎伤口、恢复状态，准备接下来的行程。"),
-    ],
-    EventType.ENCOUNTER: [
-        ("异常机关", "前方的通道藏着一道不起眼的机关装置，必须想办法破解或绕开才能继续前进。"),
-        ("上锁旧箱", "一只上锁的旧箱子半埋在角落里，缝隙中透出异样微光，需要谨慎处置。"),
-        ("可疑行者", "一名行踪可疑的陌生人挡在路中央打量着你，必须通过交涉、威慑或试探来化解局面。"),
-        ("突发异变", "周围突然出现难以忽视的异常状况封锁了去路，你必须采取行动应对眼前困境。"),
-    ],
-    EventType.COMBAT: [
-        ("突袭遭遇战", "阴影中窜出充满敌意的目标封住了退路，必须将其击败才能安全离开！"),
-        ("迎面截击", "敌对目标已经锁定了你的位置并摆出进攻架势，战斗一触即发！"),
-        ("危险伏击", "一阵急促的动静后，潜伏在此处的敌人亮出武器扑了过来！"),
-    ],
-}
 
 # 不同风险等级在自由检定失败时的确定性代价
 RISK_HP_PENALTY = {
@@ -86,6 +48,18 @@ class EventMixin:
             base_hp = 115
             mp_val = 40
             dice = [6, 6]
+        elif node.risk_level == "elite" or node.special_tag == "elite":
+            names = (
+                ["重装猎杀者", "精英黑冰特工", "改造狂战士"]
+                if is_cyber
+                else ["精英血棘骑士", "暗影处刑官", "深渊猎手"]
+            )
+            name = random.choice(names)
+            diff = max(4, node.difficulty)
+            base_stat = max(40, min(76, 44 + diff * 2))
+            base_hp = max(70, 82 + diff * 4)
+            mp_val = 30
+            dice = [6, 4]
         else:
             names = (
                 ["失控巡逻机", "义体劫匪", "黑市雇佣兵"]
@@ -135,18 +109,28 @@ class EventMixin:
         if node.active_event is not None or node.event_resolved:
             return None, []
 
+        # 明确节点类型的体验承诺：城镇→休整、战斗→战斗、事件→遭遇；仅在显式标注 ambush 时例外
         alive_preset = [
             eid for eid in node.enemy_ids if eid in all_entities and all_entities[eid].is_alive
         ]
-        if node.is_boss_node or (node.node_type == NodeType.COMBAT and alive_preset):
+        if node.is_boss_node or node.special_tag == "ambush" or node.node_type == NodeType.COMBAT:
             chosen_type = EventType.COMBAT
+        elif node.node_type == NodeType.TOWN:
+            chosen_type = EventType.REST
         else:
-            weights_map = NODE_EVENT_WEIGHTS.get(node.node_type, NODE_EVENT_WEIGHTS[NodeType.EVENT])
-            event_types = list(weights_map.keys())
-            weights = list(weights_map.values())
-            chosen_type = random.choices(event_types, weights=weights, k=1)[0]
+            chosen_type = EventType.ENCOUNTER
 
-        title, desc = random.choice(RANDOM_EVENT_TEMPLATES[chosen_type])
+        choices: list[EventChoice] = []
+        if chosen_type == EventType.ENCOUNTER:
+            scenario = random.choice(ENCOUNTER_SCENARIOS)
+            title = scenario["title"]
+            desc = scenario["description"]
+            choices = [EventChoice.model_validate(c) for c in scenario["choices"]]
+        else:
+            title, desc = random.choice(RANDOM_EVENT_TEMPLATES[chosen_type])
+            if chosen_type == EventType.COMBAT and (node.risk_level == "elite" or node.special_tag == "elite"):
+                title = "精英遭遇战"
+                desc = "强悍的精英敌人盘踞在此处，击败它将获得更丰厚的战利品！"
         spawned_entities: list[Entity] = []
         spawned_enemy: Entity | None = None
         existing_enemy_names: list[str] = []
@@ -207,6 +191,7 @@ class EventMixin:
             title=title,
             description=desc,
             resolved=False,
+            choices=choices,
         )
         node.active_event = evt
         node.event_resolved = False
@@ -302,10 +287,15 @@ class EventMixin:
             healed_hp = player.max_hp - player.hp
             healed_mp = player.max_mp - player.mp
             cleared_effects = [e.name for e in player.status_effects]
+            stress_before = player.stress
+            supplies_before = player.supplies
 
             player.hp = player.max_hp
             player.mp = player.max_mp
             player.status_effects = []
+            player.stress = max(0, player.stress - 30)
+            player.supplies = min(player.max_supplies, player.supplies + 3)
+            current_node.town_services_used = current_node.town_services_limit
 
             evt.resolved = True
             current_node.active_event = evt
@@ -317,8 +307,12 @@ class EventMixin:
                 "healed_hp": healed_hp,
                 "healed_mp": healed_mp,
                 "cleared_effects": cleared_effects,
+                "stress_delta": player.stress - stress_before,
+                "supplies_delta": player.supplies - supplies_before,
                 "hp": player.hp,
                 "mp": player.mp,
+                "stress": player.stress,
+                "supplies": player.supplies,
             }
             self.store.commit_turn(
                 version=new_version,
@@ -328,6 +322,337 @@ class EventMixin:
                 entities=[player],
                 nodes=[current_node],
                 events=[(new_version, "town_rest", payload)],
+            )
+            return {"version": new_version, **payload}
+
+    def town_action(self, action_type: str, player_id: str = "player_1") -> dict:
+        """城镇有限整备操作：camp_rest(休整) / resupply(补给) / calm_mind(减压) / leave_town(启程)"""
+        valid_actions = ("camp_rest", "resupply", "calm_mind", "leave_town")
+        if action_type not in valid_actions:
+            raise ValueError(f"不支持的城镇操作: {action_type}")
+
+        with self._lock:
+            world = self.store.get_world()
+            if world is None:
+                raise RuntimeError("世界尚未初始化")
+            current_node = self.store.get_node(world["current_node_id"])
+            player = self.store.get_entity(player_id)
+            if current_node is None or player is None:
+                raise ValueError("节点或玩家不存在")
+            self._ensure_game_active(world, player)
+
+            evt = current_node.active_event
+            if current_node.event_resolved or evt is None:
+                raise ValueError(f"【{current_node.node_name}】的整备已经结束，可以前往下一区域")
+            if evt.event_type != EventType.REST:
+                raise ValueError(f"当前位于【{current_node.node_name}】，非城镇整备节点")
+
+            if action_type == "leave_town":
+                evt.resolved = True
+                evt.resolution_summary = "已完成营地整备，准备继续远征。"
+                current_node.active_event = evt
+                current_node.event_resolved = True
+                new_version = world["version"] + 1
+                payload = {
+                    "action_type": "leave_town",
+                    "summary": "结束整备，准备出发",
+                    "remaining_services": max(
+                        0, current_node.town_services_limit - current_node.town_services_used
+                    ),
+                }
+                self.store.commit_turn(
+                    version=new_version,
+                    action_count=world["action_count"],
+                    current_node_id=world["current_node_id"],
+                    expected_version=world["version"],
+                    nodes=[current_node],
+                    events=[(new_version, "town_action", payload)],
+                )
+                return {"version": new_version, **payload}
+
+            if current_node.town_services_used >= current_node.town_services_limit:
+                raise ValueError("本城镇的整备次数已用尽，请结束整备继续前行")
+
+            healed_hp = 0
+            healed_mp = 0
+            supplies_delta = 0
+            stress_delta = 0
+            cleared_status: str | None = None
+
+            if action_type == "camp_rest":
+                healed_hp = min(player.max_hp - player.hp, max(15, int(round(player.max_hp * 0.6))))
+                healed_mp = min(player.max_mp - player.mp, max(10, int(round(player.max_mp * 0.6))))
+                player.hp += healed_hp
+                player.mp += healed_mp
+                stress_before = player.stress
+                player.stress = max(0, player.stress - 25)
+                stress_delta = player.stress - stress_before
+                cleared_status = self._cleanse_first_negative_status(player)
+                summary = f"营地休整：+{healed_hp}HP +{healed_mp}MP，压力 {stress_delta}"
+                if cleared_status:
+                    summary += f"，清除「{cleared_status}」"
+
+            elif action_type == "resupply":
+                before_sup = player.supplies
+                player.supplies = min(player.max_supplies, player.supplies + 4)
+                supplies_delta = player.supplies - before_sup
+                summary = f"补充远征补给：+{supplies_delta} 补给（当前 {player.supplies}/{player.max_supplies}）"
+
+            else:  # calm_mind
+                stress_before = player.stress
+                player.stress = max(0, player.stress - 40)
+                stress_delta = player.stress - stress_before
+                healed_mp = min(player.max_mp - player.mp, max(8, int(round(player.max_mp * 0.3))))
+                player.mp += healed_mp
+                summary = f"静心整备：压力 {stress_delta}，+{healed_mp}MP"
+
+            current_node.town_services_used += 1
+            remaining = max(0, current_node.town_services_limit - current_node.town_services_used)
+            if remaining == 0:
+                evt.resolved = True
+                evt.resolution_summary = summary
+                current_node.active_event = evt
+                current_node.event_resolved = True
+
+            new_version = world["version"] + 1
+            payload = {
+                "action_type": action_type,
+                "healed_hp": healed_hp,
+                "healed_mp": healed_mp,
+                "supplies_delta": supplies_delta,
+                "stress_delta": stress_delta,
+                "cleared_status": cleared_status,
+                "remaining_services": remaining,
+                "event_resolved": current_node.event_resolved,
+                "summary": summary,
+            }
+            self.store.commit_turn(
+                version=new_version,
+                action_count=world["action_count"],
+                current_node_id=world["current_node_id"],
+                expected_version=world["version"],
+                entities=[player],
+                nodes=[current_node],
+                events=[(new_version, "town_action", payload)],
+            )
+            return {"version": new_version, **payload}
+
+    def resolve_event_choice(self, choice_id: str, player_id: str = "player_1") -> dict:
+        """执行事件节点的结构化方案（成功或失败均推进并结算事件，杜绝无限重试）"""
+        with self._lock:
+            world = self.store.get_world()
+            if world is None:
+                raise RuntimeError("世界尚未初始化")
+            current_node = self.store.get_node(world["current_node_id"])
+            player = self.store.get_entity(player_id)
+            if current_node is None or player is None:
+                raise ValueError("节点或玩家不存在")
+            self._ensure_game_active(world, player)
+
+            evt = current_node.active_event
+            if current_node.event_resolved or evt is None:
+                raise ValueError(f"【{current_node.node_name}】的事件已结束，请前往其他区域")
+            if evt.event_type != EventType.ENCOUNTER:
+                raise ValueError("当前节点不是可选择的遭遇事件")
+
+            choice = next((c for c in evt.choices if c.choice_id == choice_id), None)
+            if choice is None:
+                raise ValueError(f"当前事件不存在方案: {choice_id}")
+
+            roll_payload: dict[str, Any] | None = None
+            hp_delta = 0
+            mp_delta = 0
+            supplies_delta = 0
+            stress_delta = 0
+            added_status: str | None = None
+            dropped_loot: list[dict] = []
+            learned_skill: dict | None = None
+            pending_skill: dict | None = None
+            is_success = True
+
+            if choice.choice_type == "cost":
+                if player.supplies < choice.supply_cost:
+                    raise ValueError(
+                        f"补给不足！执行「{choice.label}」需要 {choice.supply_cost} 补给，当前仅剩 {player.supplies}"
+                    )
+                player.supplies -= choice.supply_cost
+                supplies_delta = -choice.supply_cost
+                stress_relief = 12 if choice.reward_type == "calm" else 4
+                before_s = player.stress
+                player.stress = max(0, player.stress - stress_relief)
+                stress_delta = player.stress - before_s
+                summary = f"选择「{choice.label}」：补给 {supplies_delta}，压力 {stress_delta}，安全通过"
+
+            elif choice.choice_type == "retreat":
+                before_s = player.stress
+                player.stress = min(player.max_stress, player.stress + choice.stress_delta_on_fail)
+                stress_delta = player.stress - before_s
+                summary = f"选择「{choice.label}」：压力 +{stress_delta}，谨慎撤离"
+
+            else:
+                attr_name = choice.attr_name or "intelligence"
+                effective_attrs = player.get_effective_attributes()
+                attr_value = getattr(effective_attrs, attr_name)
+                eff_diff = max(0, current_node.difficulty + choice.difficulty_mod)
+                roll_res = self._roll_check(
+                    attr_value,
+                    extra_dice=player.extra_dice,
+                    difficulty=eff_diff,
+                )
+                outcome = roll_res["outcome"]
+                roll_payload = {
+                    **roll_res,
+                    "actor_name": f"{player.name}({choice.label})",
+                    "attr_name": attr_name,
+                    "outcome": outcome.value,
+                }
+                is_success = outcome in (
+                    CheckOutcome.CRITICAL_SUCCESS,
+                    CheckOutcome.SUCCESS,
+                    CheckOutcome.HARD_SUCCESS,
+                )
+
+                if is_success:
+                    # 按方案奖励类型发放明确收益
+                    if choice.reward_type == "supply":
+                        before_sup = player.supplies
+                        gain = 4 if outcome == CheckOutcome.CRITICAL_SUCCESS else 3
+                        player.supplies = min(player.max_supplies, player.supplies + gain)
+                        supplies_delta = player.supplies - before_sup
+                    elif choice.reward_type == "heal":
+                        heal_amt = 30 if outcome == CheckOutcome.CRITICAL_SUCCESS else 22
+                        hp_delta = min(player.max_hp - player.hp, heal_amt)
+                        player.hp += hp_delta
+                    elif choice.reward_type == "calm":
+                        before_s = player.stress
+                        player.stress = max(0, player.stress - 18)
+                        stress_delta = player.stress - before_s
+                        before_sup = player.supplies
+                        player.supplies = min(player.max_supplies, player.supplies + 2)
+                        supplies_delta = player.supplies - before_sup
+
+                    if choice.reward_type in ("loot", "rare_loot", "supply"):
+                        loot_count = (
+                            2
+                            if choice.reward_type == "rare_loot"
+                            or outcome == CheckOutcome.CRITICAL_SUCCESS
+                            else 1
+                        )
+                        if choice.reward_type == "supply" and choice.choice_id == "pick_lock":
+                            loot_count = 1 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0
+                        if loot_count > 0:
+                            context_desc = f"玩家在【{current_node.node_name}】({evt.title})选择「{choice.label}」成功"
+                            new_items, _ = self._safe_generate_loot(
+                                world=world,
+                                fortune_value=effective_attrs.fortune
+                                + (15 if choice.reward_type == "rare_loot" else 0),
+                                count=loot_count,
+                                context=context_desc,
+                            )
+                            if new_items:
+                                player.inventory.pending_loot.extend(new_items)
+                                dropped_loot = [i.model_dump(mode="json") for i in new_items]
+
+                    if choice.choice_id == "decipher_rune":
+                        mp_delta = min(player.max_mp - player.mp, 15)
+                        player.mp += mp_delta
+
+                    if stress_delta == 0:
+                        before_s = player.stress
+                        player.stress = max(0, player.stress - 6)
+                        stress_delta = player.stress - before_s
+
+                    skill_chance = 1.0 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0.35
+                    if player.is_alive and random.random() <= skill_chance:
+                        existing = [s.name for s in player.skills] + [
+                            s.name for s in player.pending_skills
+                        ]
+                        new_skill = self._safe_generate_skill(
+                            context=f"在【{current_node.node_name}】完成「{choice.label}」后领悟的技能",
+                            world_meta=world.get("meta") or {},
+                            preferred_attr=attr_name,
+                            existing_names=existing,
+                        )
+                        learned_skill, pending_skill = self._grant_skill_to_player(player, new_skill)
+
+                    parts = [f"「{choice.label}」成功"]
+                    if hp_delta > 0:
+                        parts.append(f"+{hp_delta}HP")
+                    if mp_delta > 0:
+                        parts.append(f"+{mp_delta}MP")
+                    if supplies_delta > 0:
+                        parts.append(f"+{supplies_delta}补给")
+                    if stress_delta < 0:
+                        parts.append(f"压力{stress_delta}")
+                    if dropped_loot:
+                        parts.append(f"战利品×{len(dropped_loot)}")
+                    summary = "，".join(parts)
+                else:
+                    is_crit_fail = outcome == CheckOutcome.CRITICAL_FAILURE
+                    loss = choice.hp_loss_on_fail + (6 if is_crit_fail else 0)
+                    hp_delta = -min(player.hp, loss)
+                    player.hp = max(0, player.hp - loss)
+                    if player.hp == 0:
+                        player.is_alive = False
+
+                    st_add = choice.stress_delta_on_fail + (8 if is_crit_fail else 0)
+                    before_s = player.stress
+                    player.stress = min(player.max_stress, player.stress + st_add)
+                    stress_delta = player.stress - before_s
+
+                    if is_crit_fail and player.is_alive:
+                        ef = StatusEffect(name="轻伤", modifier={attr_name: -8}, duration=3)
+                        self._apply_status_effect(player, ef)
+                        added_status = ef.name
+
+                    parts = [f"「{choice.label}」{'大失败' if is_crit_fail else '失败'}"]
+                    if hp_delta < 0:
+                        parts.append(f"{hp_delta}HP")
+                    if stress_delta > 0:
+                        parts.append(f"压力+{stress_delta}")
+                    if added_status:
+                        parts.append(f"获得「{added_status}」")
+                    summary = "，".join(parts)
+
+            # 无论成功、失败或绕行，事件状态均确定性推进并结束，禁止无限原样重掷
+            evt.resolved = True
+            evt.resolution_summary = summary
+            current_node.active_event = evt
+            current_node.event_resolved = True
+
+            self._tick_status_effects(player)
+
+            updated_meta = dict(world.get("meta") or {})
+            if not player.is_alive:
+                updated_meta["game_status"] = "defeat"
+
+            new_version = world["version"] + 1
+            payload = {
+                "choice_id": choice.choice_id,
+                "choice_label": choice.label,
+                "choice_type": choice.choice_type,
+                "is_success": is_success,
+                "roll_result": roll_payload,
+                "hp_delta": hp_delta,
+                "mp_delta": mp_delta,
+                "supplies_delta": supplies_delta,
+                "stress_delta": stress_delta,
+                "added_status": added_status,
+                "dropped_loot": dropped_loot,
+                "learned_skill": learned_skill,
+                "pending_skill": pending_skill,
+                "event_resolved": True,
+                "summary": summary,
+            }
+            self.store.commit_turn(
+                version=new_version,
+                action_count=world["action_count"],
+                current_node_id=world["current_node_id"],
+                expected_version=world["version"],
+                entities=[player],
+                nodes=[current_node],
+                events=[(new_version, "event_choice", payload)],
+                meta=updated_meta,
             )
             return {"version": new_version, **payload}
 
@@ -379,11 +704,7 @@ class EventMixin:
         is_combat = evt.event_type == EventType.COMBAT
         is_encounter = evt.event_type == EventType.ENCOUNTER
 
-        node_enemies: list[Entity] = [
-            e
-            for eid in current_node.enemy_ids
-            if (e := self.store.get_entity(eid)) is not None
-        ]
+        node_enemies: list[Entity] = list(self._load_node_enemies(current_node).values())
         alive_enemies = [e for e in node_enemies if e.is_alive]
 
         effective_attrs = player.get_effective_attributes()
@@ -416,11 +737,14 @@ class EventMixin:
                 loss = 4
             hp_delta = -loss
             player.hp = max(0, player.hp - loss)
+            if is_encounter:
+                player.stress = min(player.max_stress, player.stress + 10)
         elif outcome == CheckOutcome.CRITICAL_FAILURE:
             loss = RISK_HP_PENALTY[risk_level]["critical_failure"]
             hp_delta = -loss
             player.hp = max(0, player.hp - loss)
             if is_encounter or risk_level == "high":
+                player.stress = min(player.max_stress, player.stress + 16)
                 effect = StatusEffect(name="轻伤", modifier={attr_name: -10}, duration=3)
                 self._apply_status_effect(player, effect)
                 newly_applied_player_statuses.add(effect.name)
@@ -436,7 +760,6 @@ class EventMixin:
                     "target": "enemy",
                     "name": "破绽暴露",
                     "attr": "tolerance",
-                    "polarity": "debuff",
                 }
             if eff_spec is not None:
                 magnitude, duration = (
@@ -517,6 +840,14 @@ class EventMixin:
         learned_skill: dict | None = None
         pending_skill: dict | None = None
         event_resolved_now = False
+        # 遭遇事件无论成功还是失败，都会推进并结算事件（防止无限原地重试）
+        if evt.event_type == EventType.ENCOUNTER and not is_success:
+            evt.resolved = True
+            evt.resolution_summary = f"检定失败（HP {hp_delta}），事件已收场"
+            current_node.active_event = evt
+            current_node.event_resolved = True
+            event_resolved_now = True
+
         if evt.event_type in (EventType.ENCOUNTER, EventType.REST) and is_success:
             evt.resolved = True
             current_node.active_event = evt
@@ -551,11 +882,7 @@ class EventMixin:
                 learned_skill, pending_skill = self._grant_skill_to_player(player, new_skill)
 
         new_version = world["version"] + 1
-        updated_meta = dict(world.get("meta") or {})
-        if not player.is_alive:
-            updated_meta["game_status"] = "defeat"
-        elif victory_now:
-            updated_meta["game_status"] = "victory"
+        updated_meta = self._build_updated_meta(world, player, victory_now)
 
         payload = {
             "player_id": player.entity_id,
@@ -587,19 +914,9 @@ class EventMixin:
         events_to_append: list[tuple[int, str, dict[str, Any]]] = [
             (new_version, "attribute_check", payload)
         ]
-        if victory_now:
-            new_version += 1
-            events_to_append.append(
-                (
-                    new_version,
-                    "game_victory",
-                    {
-                        "player_id": player.entity_id,
-                        "boss_node_id": current_node.node_id,
-                        "goal": updated_meta.get("goal", ""),
-                    },
-                )
-            )
+        new_version = self._append_victory_event(
+            events_to_append, new_version, victory_now, player, current_node, updated_meta
+        )
         self.store.commit_turn(
             version=new_version,
             action_count=world["action_count"],

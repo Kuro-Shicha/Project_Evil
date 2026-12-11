@@ -296,15 +296,6 @@ class GameStore:
             rows = session.scalars(stmt).all()
             return [Entity.model_validate(r.data) for r in rows]
 
-    def delete_entity(self, entity_id: str) -> bool:
-        with Session(self.engine) as session:
-            row = session.get(EntityRow, entity_id)
-            if row is None:
-                return False
-            session.delete(row)
-            session.commit()
-            return True
-
     # ---------- MapNode CRUD ----------
 
     def save_node(self, node: MapNode) -> None:
@@ -328,17 +319,6 @@ class GameStore:
             return [MapNode.model_validate(r.data) for r in rows]
 
     # ---------- GameEvent CRUD ----------
-
-    def append_event(self, version: int, event_type: str, payload: dict[str, Any]) -> None:
-        with Session(self.engine) as session:
-            session.add(
-                GameEventRow(
-                    version=version,
-                    event_type=event_type,
-                    payload=payload,
-                )
-            )
-            session.commit()
 
     def list_events(self, limit: int = 50) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
@@ -408,53 +388,34 @@ class GameStore:
             session.commit()
         return self.get_llm_config(cfg["config_id"]) or cfg
 
+    @staticmethod
+    def _llm_row_to_dict(row: LLMConfigRow) -> dict[str, Any]:
+        return {
+            "config_id": row.config_id,
+            "name": row.name,
+            "base_url": row.base_url,
+            "model": row.model,
+            "api_key": row.api_key,
+            "temperature": row.temperature,
+            "is_active": row.is_active,
+        }
+
     def get_llm_config(self, config_id: str) -> dict[str, Any] | None:
         with Session(self.engine) as session:
             row = session.get(LLMConfigRow, config_id)
-            if row is None:
-                return None
-            return {
-                "config_id": row.config_id,
-                "name": row.name,
-                "base_url": row.base_url,
-                "model": row.model,
-                "api_key": row.api_key,
-                "temperature": row.temperature,
-                "is_active": row.is_active,
-            }
+            return self._llm_row_to_dict(row) if row is not None else None
 
     def list_llm_configs(self) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
             rows = session.scalars(select(LLMConfigRow)).all()
-            return [
-                {
-                    "config_id": r.config_id,
-                    "name": r.name,
-                    "base_url": r.base_url,
-                    "model": r.model,
-                    "api_key": r.api_key,
-                    "temperature": r.temperature,
-                    "is_active": r.is_active,
-                }
-                for r in rows
-            ]
+            return [self._llm_row_to_dict(r) for r in rows]
 
     def get_active_llm_config(self) -> dict[str, Any] | None:
         with Session(self.engine) as session:
             row = session.scalars(
                 select(LLMConfigRow).where(LLMConfigRow.is_active.is_(True))
             ).first()
-            if row is None:
-                return None
-            return {
-                "config_id": row.config_id,
-                "name": row.name,
-                "base_url": row.base_url,
-                "model": row.model,
-                "api_key": row.api_key,
-                "temperature": row.temperature,
-                "is_active": row.is_active,
-            }
+            return self._llm_row_to_dict(row) if row is not None else None
 
     def activate_llm_config(self, config_id: str) -> dict[str, Any] | None:
         with Session(self.engine) as session:
@@ -526,6 +487,18 @@ class GameStore:
 
     # ---------- NarrativeLog CRUD ----------
 
+    @staticmethod
+    def _narrative_row_to_dict(row: NarrativeLogRow) -> dict[str, Any]:
+        return {
+            "id": f"log-{row.id}",
+            "role": row.role,
+            "text": row.text,
+            "rolls": row.rolls or [],
+            "stateChanges": row.state_changes or [],
+            "ruleError": row.rule_error,
+            "timestamp": row.timestamp,
+        }
+
     def append_narrative_log(
         self,
         role: str,
@@ -549,15 +522,7 @@ class GameStore:
             session.add(row)
             session.commit()
             session.refresh(row)
-            return {
-                "id": f"log-{row.id}",
-                "role": row.role,
-                "text": row.text,
-                "rolls": row.rolls or [],
-                "stateChanges": row.state_changes or [],
-                "ruleError": row.rule_error,
-                "timestamp": row.timestamp,
-            }
+            return self._narrative_row_to_dict(row)
 
     def list_narrative_logs(self, limit: int = 100, recent_only: bool = False) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
@@ -567,18 +532,7 @@ class GameStore:
             else:
                 stmt = select(NarrativeLogRow).order_by(NarrativeLogRow.id.asc()).limit(limit)
                 rows = session.scalars(stmt).all()
-            return [
-                {
-                    "id": f"log-{r.id}",
-                    "role": r.role,
-                    "text": r.text,
-                    "rolls": r.rolls or [],
-                    "stateChanges": r.state_changes or [],
-                    "ruleError": r.rule_error,
-                    "timestamp": r.timestamp,
-                }
-                for r in rows
-            ]
+            return [self._narrative_row_to_dict(r) for r in rows]
 
     # ---------- AgentTrace CRUD ----------
 

@@ -5,16 +5,14 @@ import uuid
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-from app.core.models import Skill
-
-
-VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+from app.core.llm_utils import parse_llm_json
+from app.core.models import Skill, VALID_ATTRS
 
 SKILL_GEN_SYSTEM_PROMPT = """你是一个 TRPG 技能设计师，负责根据【角色定位/世界观背景/领悟事件】为玩家设计 1 个独特且贴合语境的消耗魔力(MP)技能。
 只输出严格 JSON 对象（不要加 markdown 代码块）：
 
 {
-  "name": "2~6字中文技能名（具体利落，如“裂甲重劈”“扬尘袭目”“过载脉冲”“凝神愈伤”）",
+  "name": "2~6字中文技能名（可以中二点，如：“星爆气流斩”、“月牙天冲”、“必胜登龙斩”）",
   "description": "12~34字，说明动作画面与实际战术效果",
   "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance",
   "mp_cost": 8~22 的整数,
@@ -24,7 +22,7 @@ SKILL_GEN_SYSTEM_PROMPT = """你是一个 TRPG 技能设计师，负责根据【
   "heal_amount": 0~28 的整数（仅 heal 技能有效，其他填 0）,
   "pierce_tolerance": true 或 false（法术/精神/脉冲类技能填 true，物理类填 false）,
   "status_name": "2~6字状态名或 null（如“破甲”“致盲”“动摇”“战意”）",
-  "status_modifier": {"属性名": 整数}（enemy 减益填 -15~-5 的负整数，self 增益填 5~14 的正整数，最多 2 条属性；无状态填 {}）,
+  "status_modifier": {"属性名": 整数}（enemy 减益填 -30~-5 的负整数，self 增益填 5~30 的正整数，最多 3 条属性；无状态填 {}）,
   "status_duration": 2~4 的整数
 }
 
@@ -123,14 +121,6 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
 }
 
 
-def _strip_code_fence(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
-    return text
-
-
 def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skill:
     """对 LLM 生成的技能原始字典执行确定性边界钳位与 Schema 校验"""
     attr = str(raw.get("attr_name") or fallback_attr).strip()
@@ -173,17 +163,17 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
     raw_mods = raw.get("status_modifier") if isinstance(raw.get("status_modifier"), dict) else {}
     clean_mods: dict[str, int] = {}
     for k, v in raw_mods.items():
-        if k not in VALID_ATTRS or len(clean_mods) >= 2:
+        if k not in VALID_ATTRS or len(clean_mods) >= 3:
             continue
         try:
             val = int(v)
         except (TypeError, ValueError):
             continue
         if target_type == "enemy":
-            mag = max(4, min(15, abs(val)))
+            mag = max(5, min(30, abs(val)))
             clean_mods[k] = -mag
         else:
-            mag = max(4, min(15, abs(val)))
+            mag = max(5, min(30, abs(val)))
             clean_mods[k] = mag
 
     # 若声明为 debuff_attack / buff 但未给合法修正，自动补齐一条合理修正
@@ -265,13 +255,11 @@ def generate_skill_via_llm(
         "existing_names": existing_names or [],
         "context": context,
     }
-    resp = llm.invoke(
+    resp = llm.bind(max_tokens=600).invoke(
         [
             SystemMessage(content=SKILL_GEN_SYSTEM_PROMPT),
             HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
         ]
     )
-    parsed = json.loads(_strip_code_fence(str(resp.content)))
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM 返回的技能格式不是 JSON 对象")
+    parsed = parse_llm_json(str(resp.content), error_context="LLM 返回的技能格式")
     return sanitize_skill(parsed, fallback_attr=preferred_attr)

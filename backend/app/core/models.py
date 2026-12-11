@@ -3,10 +3,21 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.core.pixel_icons import sanitize_icon
+
 
 BASE_ATTR_VALUE = 30
 TOTAL_ALLOCATION_POINTS = 60
 MAX_PLAYER_SKILLS = 4
+VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+DEFAULT_ALLOCATION: dict[str, int] = {
+    "strength": 15,
+    "dexterity": 15,
+    "intelligence": 10,
+    "fortune": 10,
+    "will": 5,
+    "tolerance": 5,
+}
 
 
 class NodeWeightConfig(BaseModel):
@@ -24,11 +35,11 @@ class NodeWeightConfig(BaseModel):
 
 
 class MapGenConfig(BaseModel):
-    """玩家可调节的地图生成参数"""
+    """玩家可调节的地图生成参数（支持更长远征路线，10~15 层可达 30~50 节点）"""
 
-    num_layers: int = Field(default=5, ge=3, le=8, description="地图总层数（含起点层与终局层）")
+    num_layers: int = Field(default=9, ge=3, le=16, description="地图总层数（含起点层与终局层）")
     min_nodes_per_layer: int = Field(default=2, ge=1, le=4, description="中间每层最少节点数")
-    max_nodes_per_layer: int = Field(default=3, ge=1, le=4, description="中间每层最多节点数")
+    max_nodes_per_layer: int = Field(default=4, ge=1, le=4, description="中间每层最多节点数")
     node_weights: NodeWeightConfig = Field(
         default_factory=NodeWeightConfig, description="节点类型权重"
     )
@@ -111,14 +122,64 @@ class StatusEffect(BaseModel):
     duration: int = Field(..., description="持续回合数，-1 表示永久")
 
 
-# 塔科夫式物品与二维网格背包
+def rotate_shape_matrix(shape: list[list[int]], rotation: int = 0) -> list[list[int]]:
+    """将二维 0/1 形状矩阵顺时针旋转 90° * (rotation % 4)"""
+    mat = [list(row) for row in shape]
+    steps = rotation % 4
+    for _ in range(steps):
+        if not mat or not mat[0]:
+            break
+        rows_n = len(mat)
+        cols_n = len(mat[0])
+        mat = [[mat[rows_n - 1 - r][c] for r in range(rows_n)] for c in range(cols_n)]
+    return mat
+
+
+def normalize_shape_matrix(
+    raw_shape: list[list[int]] | None, fallback_w: int = 1, fallback_h: int = 1
+) -> list[list[int]]:
+    """规范化 0/1 形状矩阵：补齐矩形、裁剪全 0 边缘、限制最大 6×6，空值回退为实心矩形"""
+    if not raw_shape:
+        w = max(1, min(6, fallback_w))
+        h = max(1, min(6, fallback_h))
+        return [[1] * w for _ in range(h)]
+
+    cleaned_rows: list[list[int]] = []
+    for row in raw_shape[:6]:
+        if isinstance(row, list) and row:
+            cleaned_rows.append([1 if int(v) else 0 for v in row[:6]])
+    if not cleaned_rows:
+        w = max(1, min(6, fallback_w))
+        h = max(1, min(6, fallback_h))
+        return [[1] * w for _ in range(h)]
+
+    max_cols = max(len(r) for r in cleaned_rows)
+    padded = [r + [0] * (max_cols - len(r)) for r in cleaned_rows]
+
+    non_empty_rows = [i for i, r in enumerate(padded) if any(r)]
+    if not non_empty_rows:
+        w = max(1, min(6, fallback_w))
+        h = max(1, min(6, fallback_h))
+        return [[1] * w for _ in range(h)]
+    r0, r1 = non_empty_rows[0], non_empty_rows[-1]
+    trimmed_r = padded[r0 : r1 + 1]
+    non_empty_cols = [c for c in range(max_cols) if any(row[c] for row in trimmed_r)]
+    c0, c1 = non_empty_cols[0], non_empty_cols[-1]
+    return [row[c0 : c1 + 1] for row in trimmed_r]
+
+
+# 塔科夫式物品与二维网格背包（支持 L/T/Z/十字等不规则多格形状）
 class Item(BaseModel):
     item_id: str = Field(..., description="物品实例唯一标识")
     name: str = Field(..., description="物品名称")
     description: str = Field(default="", description="物品描述")
     rarity: Literal["common", "rare", "epic"] = Field(default="common", description="品质")
-    width: int = Field(default=1, ge=1, le=6, description="默认占宽（列数）")
-    height: int = Field(default=1, ge=1, le=6, description="默认占高（行数）")
+    width: int = Field(default=1, ge=1, le=6, description="外接框宽度（列数）")
+    height: int = Field(default=1, ge=1, le=6, description="外接框高度（行数）")
+    shape: list[list[int]] = Field(
+        default_factory=list,
+        description="二维 0/1 形状矩阵（1=实占格，0=空缺格），为空时默认 width×height 实心矩形",
+    )
     modifiers: dict[str, int] = Field(default_factory=dict, description="携带时提供的属性加成")
     item_type: Literal["gear", "consumable", "key"] = Field(
         default="gear", description="道具类型：gear(装备) / consumable(消耗品) / key(钥匙)"
@@ -126,6 +187,34 @@ class Item(BaseModel):
     heal_hp: int = Field(default=0, ge=0, description="消耗品回复的生命值")
     heal_mp: int = Field(default=0, ge=0, description="消耗品回复的魔力值")
     key_tag: str | None = Field(default=None, description="钥匙标识（用于开启对应锁具）")
+    icon: list[list[int]] = Field(
+        default_factory=list,
+        description="8×8 像素图标矩阵（0透明/1靛蓝/2白/3红/4绿/5蓝/6黄），为空时按名称回退确定性图标",
+    )
+
+    @model_validator(mode="after")
+    def _sync_shape_and_bounds(self) -> "Item":
+        norm = normalize_shape_matrix(self.shape, fallback_w=self.width, fallback_h=self.height)
+        self.shape = norm
+        self.height = len(norm)
+        self.width = len(norm[0])
+        self.icon = sanitize_icon(
+            self.icon, name=self.name, item_type=self.item_type, key_tag=self.key_tag
+        )
+        return self
+
+    def get_rotated_shape(self, rotation: int = 0) -> list[list[int]]:
+        return rotate_shape_matrix(self.shape, rotation)
+
+    def get_cells(self, rotation: int = 0) -> list[tuple[int, int]]:
+        """返回旋转后占据的相对 (dx, dy) 格坐标列表"""
+        mat = self.get_rotated_shape(rotation)
+        return [
+            (c, r)
+            for r, row in enumerate(mat)
+            for c, val in enumerate(row)
+            if val
+        ]
 
 
 class Skill(BaseModel):
@@ -168,17 +257,22 @@ class NpcInfo(BaseModel):
 
 class PlacedItem(BaseModel):
     item: Item
-    x: int = Field(ge=0, description="左上角列坐标 (0-based)")
-    y: int = Field(ge=0, description="左上角行坐标 (0-based)")
-    rotated: bool = Field(default=False, description="是否旋转90度")
+    x: int = Field(ge=0, description="外接框左上角列坐标 (0-based)")
+    y: int = Field(ge=0, description="外接框左上角行坐标 (0-based)")
+    rotated: bool = Field(default=False, description="兼容字段：是否旋转")
+    rotation: int = Field(default=0, ge=0, le=3, description="顺时针旋转次数 0/1/2/3（每次 90°）")
 
-    @property
-    def effective_width(self) -> int:
-        return self.item.height if self.rotated else self.item.width
+    @model_validator(mode="after")
+    def _sync_rotation(self) -> "PlacedItem":
+        if self.rotation == 0 and self.rotated:
+            self.rotation = 1
+        self.rotation = self.rotation % 4
+        self.rotated = self.rotation % 2 == 1
+        return self
 
-    @property
-    def effective_height(self) -> int:
-        return self.item.width if self.rotated else self.item.height
+    def get_occupied_cells(self) -> list[tuple[int, int]]:
+        """返回物品在背包网格中实际占据的绝对 (x, y) 坐标列表"""
+        return [(self.x + dx, self.y + dy) for dx, dy in self.item.get_cells(self.rotation)]
 
 
 class InventoryGrid(BaseModel):
@@ -199,6 +293,10 @@ class Entity(BaseModel):
     max_hp: int = Field(..., description="最大生命值")
     mp: int = Field(..., description="魔法值")
     max_mp: int = Field(..., description="最大魔法值")
+    supplies: int = Field(default=8, ge=0, le=20, description="远征补给（行军/绕路/精英路线消耗）")
+    max_supplies: int = Field(default=12, ge=1, le=20, description="补给携带上限")
+    stress: int = Field(default=0, ge=0, le=100, description="压力值（0~100，高压力会削弱意志与运气）")
+    max_stress: int = Field(default=100, ge=50, le=200, description="压力上限")
     is_alive: bool = True
     extra_dice: list[int] = Field(default_factory=list, description="额外骰子面数列表", max_length=5)
     status_effects: list[StatusEffect] = Field(default_factory=list, description="异常状态列表")
@@ -211,7 +309,7 @@ class Entity(BaseModel):
     inventory: InventoryGrid = Field(default_factory=InventoryGrid, description="塔科夫式二维格子物品栏")
 
     def get_effective_attributes(self) -> Attributes:
-        # 计算应用异常状态 + 背包携带道具加成后的有效属性
+        # 计算应用异常状态 + 背包携带道具 + 玩家高压力惩罚后的有效属性
         effective_attrs = self.attributes.model_dump()
         for effect in self.status_effects:
             for attr, mod in effect.modifier.items():
@@ -221,6 +319,13 @@ class Entity(BaseModel):
             for attr, mod in placed.item.modifiers.items():
                 if attr in effective_attrs:
                     effective_attrs[attr] = max(0, min(100, effective_attrs[attr] + mod))
+        if self.is_player:
+            if self.stress >= 85:
+                effective_attrs["will"] = max(0, effective_attrs["will"] - 10)
+                effective_attrs["fortune"] = max(0, effective_attrs["fortune"] - 10)
+            elif self.stress >= 60:
+                effective_attrs["will"] = max(0, effective_attrs["will"] - 5)
+                effective_attrs["fortune"] = max(0, effective_attrs["fortune"] - 5)
         return Attributes(**effective_attrs)
 
 # 地图节点
@@ -238,13 +343,40 @@ class EventType(str, Enum):
     REST = "rest"
 
 
+class EventChoice(BaseModel):
+    """事件节点的结构化有后果方案（每项绑定属性/资源代价、成功与失败效果）"""
+
+    choice_id: str = Field(..., description="选项唯一标识")
+    label: str = Field(..., description="简短直白行动名（如 拆解机关 / 强行突破 / 消耗补给绕行）")
+    description: str = Field(default="", description="方案说明")
+    choice_type: Literal["check", "cost", "retreat"] = Field(
+        default="check", description="check(属性检定) / cost(消耗资源免检定) / retreat(稳妥撤退)"
+    )
+    attr_name: Literal[
+        "strength", "dexterity", "intelligence", "fortune", "will", "tolerance"
+    ] | None = Field(default=None, description="检定绑定属性")
+    difficulty_mod: int = Field(default=0, ge=-15, le=20, description="相对节点难度的额外修正")
+    supply_cost: int = Field(default=0, ge=0, le=5, description="需消耗的补给数")
+    stress_delta_on_fail: int = Field(default=12, ge=0, le=40, description="失败或撤退增加的压力")
+    hp_loss_on_fail: int = Field(default=8, ge=0, le=40, description="失败损失的生命")
+    reward_type: Literal["loot", "rare_loot", "supply", "heal", "calm", "bypass"] = Field(
+        default="loot", description="成功/执行后的主要收益类型"
+    )
+    success_preview: str = Field(default="", description="成功或执行效果预览")
+    failure_preview: str = Field(default="", description="失败后果预览")
+
+
 class NodeEvent(BaseModel):
-    # 节点唯一触发的随机事件实例
+    # 节点唯一触发的事件实例
     event_id: str = Field(..., description="事件实例唯一标识")
-    event_type: EventType = Field(..., description="随机事件类型：combat / encounter / rest")
-    title: str = Field(..., description="随机事件标题")
-    description: str = Field(default="", description="随机事件情境描述")
+    event_type: EventType = Field(..., description="事件类型：combat / encounter / rest")
+    title: str = Field(..., description="事件标题")
+    description: str = Field(default="", description="事件情境描述")
     resolved: bool = Field(default=False, description="事件是否已结束")
+    choices: list[EventChoice] = Field(
+        default_factory=list, description="遭遇事件提供的 2~3 个有后果方案"
+    )
+    resolution_summary: str | None = Field(default=None, description="事件结算结果摘要")
 
 
 class MapNode(BaseModel):
@@ -254,11 +386,23 @@ class MapNode(BaseModel):
     node_type: NodeType = Field(..., description="节点类型")
     description: str = Field(default="", description="节点情境与开放式描述")
     difficulty: int = Field(..., description="节点难度修正")
+    risk_level: Literal["safe", "normal", "elite", "boss"] = Field(
+        default="normal", description="路线风险等级：safe / normal / elite / boss"
+    )
+    reward_hint: Literal["none", "rest", "supply", "loot", "rare_loot"] = Field(
+        default="none", description="路线奖励倾向：none / rest / supply / loot / rare_loot"
+    )
+    supply_cost: int = Field(default=1, ge=0, le=5, description="前往该节点消耗的远征补给")
+    special_tag: str | None = Field(
+        default=None, description="显式特殊标签（如 elite / ambush / sanctuary）"
+    )
+    town_services_used: int = Field(default=0, ge=0, description="城镇整备已使用次数")
+    town_services_limit: int = Field(default=2, ge=1, le=5, description="城镇整备最大可用次数")
     neighbor_nodes: list[str] = Field(default_factory=list, description="相邻节点列表")
     enemy_ids: list[str] = Field(default_factory=list, description="节点绑定的敌人ID列表")
     visited: bool = Field(default=False, description="是否已访问")
-    event_resolved: bool = Field(default=False, description="该节点随机事件是否已结束")
-    active_event: NodeEvent | None = Field(default=None, description="当前节点触发的随机事件")
+    event_resolved: bool = Field(default=False, description="该节点事件是否已结束")
+    active_event: NodeEvent | None = Field(default=None, description="当前节点触发的事件")
     layer: int = Field(default=0, description="分层地图所在层数（0 为起点，末层为终局）")
     is_boss_node: bool = Field(default=False, description="是否为终局首领节点")
     content_generated: bool = Field(default=True, description="节点名称与风貌是否已懒渲染生成")

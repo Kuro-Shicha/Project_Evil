@@ -4,6 +4,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from app.core.llm_utils import parse_llm_json
 from app.core.models import EventType, MapNode, NodeType
 
 
@@ -13,9 +14,9 @@ NODE_RENDER_PROMPT = """你是 TRPG 地图与事件生成助手。
 
 {
   "node_name": "3~8个字的地名，贴合世界观，不要和上一区域重名",
-  "node_description": "35~75字的环境描写，写具体地貌、光线、声音或气味，禁止浮夸比喻与反问",
+  "node_description": "35~75字的环境描写，平铺直叙的描写，要让用户迅速了解情况，禁止浮夸比喻与反问",
   "event_title": "4~8个字的随机事件标题",
-  "event_description": "35~75字的事件具体情况，必须严格符合指定的 event_type（combat 为遭遇敌对目标、encounter 为机关/谜题/突发危机/神秘人、rest 为安全喘息或补给）",
+  "event_description": "35~75字的事件具体情况，必须严格符合指定的 event_type（combat 为遭遇敌对目标、encounter 为特殊事件、rest 为自由休息）",
   "enemy_name": "仅当 need_enemy_name 为 true 时填写 3~8 个字的敌人名称，否则留空字符串"
 }
 
@@ -54,17 +55,6 @@ def fallback_node_description(node: MapNode, genre: str) -> str:
     return "空气潮湿阴冷，枯枝与碎石散落在小径两侧，微弱光线勉强照出前路轮廓。"
 
 
-def _parse_json(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM 节点渲染输出不是 JSON 对象")
-    return parsed
-
-
 def render_node_content_via_llm(
     llm: Any,
     *,
@@ -96,7 +86,7 @@ def render_node_content_via_llm(
             HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
         ]
     )
-    data = _parse_json(str(resp.content))
+    data = parse_llm_json(str(resp.content), error_context="LLM 节点渲染")
     return {
         "node_name": str(data.get("node_name", "")).strip()[:16],
         "node_description": str(data.get("node_description", "")).strip()[:160],

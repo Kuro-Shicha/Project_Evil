@@ -65,29 +65,27 @@ class InventoryMixin:
         return items
 
     @staticmethod
-    def _can_place_item(
+    def _can_place_cells(
         inv: InventoryGrid,
         x: int,
         y: int,
-        w: int,
-        h: int,
+        cells: list[tuple[int, int]],
         ignore_item_id: str | None = None,
     ) -> bool:
-        """确定性 AABB 碰撞与越界检测"""
-        if x < 0 or y < 0 or x + w > inv.cols or y + h > inv.rows:
+        """确定性逐格多格形状碰撞与越界检测（允许不规则物品在空缺凹槽处互相嵌合）"""
+        if not cells:
             return False
+        occupied: set[tuple[int, int]] = set()
         for placed in inv.items:
             if ignore_item_id and placed.item.item_id == ignore_item_id:
                 continue
-            pw = placed.effective_width
-            ph = placed.effective_height
-            overlap = not (
-                x + w <= placed.x
-                or placed.x + pw <= x
-                or y + h <= placed.y
-                or placed.y + ph <= y
-            )
-            if overlap:
+            occupied.update(placed.get_occupied_cells())
+
+        for dx, dy in cells:
+            gx, gy = x + dx, y + dy
+            if gx < 0 or gy < 0 or gx >= inv.cols or gy >= inv.rows:
+                return False
+            if (gx, gy) in occupied:
                 return False
         return True
 
@@ -97,9 +95,10 @@ class InventoryMixin:
         x: int,
         y: int,
         rotated: bool = False,
+        rotation: int | None = None,
         player_id: str = "player_1",
     ) -> dict:
-        """将待拾取弹窗中的道具拖入背包指定格子"""
+        """将待拾取弹窗中的异形道具拖入背包指定格子"""
         with self._lock:
             world = self.store.get_world()
             player = self.store.get_entity(player_id)
@@ -112,18 +111,24 @@ class InventoryMixin:
             if target_item is None:
                 raise ValueError("待拾取战利品中不存在该道具")
 
-            w = target_item.height if rotated else target_item.width
-            h = target_item.width if rotated else target_item.height
-            if not self._can_place_item(player.inventory, x, y, w, h):
+            rot = (rotation % 4) if rotation is not None else (1 if rotated else 0)
+            cells = target_item.get_cells(rot)
+            if not self._can_place_cells(player.inventory, x, y, cells):
                 raise ValueError(
-                    f"无法将【{target_item.name}】({w}×{h}) 放置到 ({x}, {y})：超出边界或与其他物品重叠"
+                    f"无法将【{target_item.name}】放置到 ({x}, {y})：超出边界或与其他物品重叠"
                 )
 
             player.inventory.pending_loot = [
                 i for i in player.inventory.pending_loot if i.item_id != item_id
             ]
             player.inventory.items.append(
-                PlacedItem(item=target_item, x=x, y=y, rotated=rotated)
+                PlacedItem(
+                    item=target_item,
+                    x=x,
+                    y=y,
+                    rotated=(rot % 2 == 1),
+                    rotation=rot,
+                )
             )
 
             new_version = world["version"] + 1
@@ -142,7 +147,8 @@ class InventoryMixin:
                             "name": target_item.name,
                             "x": x,
                             "y": y,
-                            "rotated": rotated,
+                            "rotated": rot % 2 == 1,
+                            "rotation": rot,
                         },
                     )
                 ],
@@ -155,9 +161,10 @@ class InventoryMixin:
         x: int,
         y: int,
         rotated: bool = False,
+        rotation: int | None = None,
         player_id: str = "player_1",
     ) -> dict:
-        """在物品栏格子内拖拽移动或旋转已有物品"""
+        """在物品栏格子内拖拽移动或 90° 四向旋转已有异形物品"""
         with self._lock:
             world = self.store.get_world()
             player = self.store.get_entity(player_id)
@@ -170,14 +177,15 @@ class InventoryMixin:
             if placed is None:
                 raise ValueError("物品栏中不存在该物品")
 
-            w = placed.item.height if rotated else placed.item.width
-            h = placed.item.width if rotated else placed.item.height
-            if not self._can_place_item(player.inventory, x, y, w, h, ignore_item_id=item_id):
+            rot = (rotation % 4) if rotation is not None else (1 if rotated else 0)
+            cells = placed.item.get_cells(rot)
+            if not self._can_place_cells(player.inventory, x, y, cells, ignore_item_id=item_id):
                 raise ValueError(f"无法移动到 ({x}, {y})：空间不足或与其他物品重叠")
 
             placed.x = x
             placed.y = y
-            placed.rotated = rotated
+            placed.rotation = rot
+            placed.rotated = rot % 2 == 1
 
             new_version = world["version"] + 1
             self.store.commit_turn(
@@ -186,6 +194,66 @@ class InventoryMixin:
                 current_node_id=world["current_node_id"],
                 expected_version=world["version"],
                 entities=[player],
+            )
+            return self.get_snapshot()
+
+    def sort_inventory(self, player_id: str = "player_1") -> dict:
+        """一键整理：按占格数降序 + first-fit 装箱（优先保持当前朝向，必要时尝试四向旋转）"""
+        with self._lock:
+            world = self.store.get_world()
+            player = self.store.get_entity(player_id)
+            if world is None or player is None:
+                raise ValueError("世界或玩家不存在")
+
+            inv = player.inventory
+            if len(inv.items) <= 1:
+                return self.get_snapshot()
+
+            ordered = sorted(
+                inv.items,
+                key=lambda p: (-len(p.item.get_cells()), p.item.item_id),
+            )
+
+            occupied: set[tuple[int, int]] = set()
+            packed: list[tuple[PlacedItem, int, int, int]] = []
+            for placed in ordered:
+                rotations = [placed.rotation] + [r for r in range(4) if r != placed.rotation]
+                spot: tuple[int, int, int, list[tuple[int, int]]] | None = None
+                for rot in rotations:
+                    cells = placed.item.get_cells(rot)
+                    w = max(dx for dx, _ in cells) + 1
+                    h = max(dy for _, dy in cells) + 1
+                    for y in range(inv.rows - h + 1):
+                        for x in range(inv.cols - w + 1):
+                            absolute = [(x + dx, y + dy) for dx, dy in cells]
+                            if all(c not in occupied for c in absolute):
+                                spot = (x, y, rot, absolute)
+                                break
+                        if spot:
+                            break
+                    if spot:
+                        break
+                if spot is None:
+                    # 贪心装箱对异形物品不保证成功：原布局本身是可行解，保持不变
+                    return self.get_snapshot()
+                x, y, rot, absolute = spot
+                occupied.update(absolute)
+                packed.append((placed, x, y, rot))
+
+            for placed, x, y, rot in packed:
+                placed.x = x
+                placed.y = y
+                placed.rotation = rot
+                placed.rotated = rot % 2 == 1
+
+            new_version = world["version"] + 1
+            self.store.commit_turn(
+                version=new_version,
+                action_count=world["action_count"],
+                current_node_id=world["current_node_id"],
+                expected_version=world["version"],
+                entities=[player],
+                events=[(new_version, "inventory_sorted", {"count": len(packed)})],
             )
             return self.get_snapshot()
 
