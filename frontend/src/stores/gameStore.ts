@@ -2,9 +2,11 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import {
   activateLLMConfig,
+  buyShopOffer,
   clearPendingLoot,
   combatAttack,
   combatCastSkill,
+  combatDefend,
   combatUseItem,
   createCharacter,
   createLLMConfig,
@@ -21,7 +23,11 @@ import {
   fetchSuggestions,
   fetchWorlds,
   learnPendingSkill,
+  leaveShop,
   moveInventoryItem,
+  moveToNode as apiMoveToNode,
+  pickSkillReward,
+  pickTreasure,
   placeLootItem,
   resetGame,
   sortInventory,
@@ -118,17 +124,20 @@ export const useGameStore = defineStore('game', () => {
   }
 
   watch(
-    () => [isCombatActive.value, snapshot.value?.current_node?.node_id ?? null] as const,
+    [isCombatActive, () => snapshot.value?.current_node?.node_id ?? null],
     ([active, nodeId], prev) => {
       const prevActive = prev?.[0] ?? false
-      if (active) {
-        if (nodeId && nodeId !== lastCombatNodeId.value) {
-          combatTurnLogs.value = []
-          combatError.value = null
-          lastCombatNodeId.value = nodeId
-        } else if (!prevActive) {
-          combatError.value = null
-        }
+      const prevNodeId = prev?.[1] ?? null
+      if (!active) return
+      const isNewCombatNode = Boolean(nodeId && nodeId !== lastCombatNodeId.value)
+      const enteredCombat = !prevActive || nodeId !== prevNodeId
+      if (isNewCombatNode) {
+        combatTurnLogs.value = []
+        combatError.value = null
+        lastCombatNodeId.value = nodeId
+        combatViewOpen.value = true
+      } else if (enteredCombat) {
+        combatError.value = null
         combatViewOpen.value = true
       }
     },
@@ -325,14 +334,99 @@ export const useGameStore = defineStore('game', () => {
     }
   }
 
+  async function performCombatDefend() {
+    if (isCombatActing.value || isStreaming.value) return
+    isCombatActing.value = true
+    combatError.value = null
+    try {
+      const resp = await combatDefend()
+      _recordCombatAction('防守架势', resp)
+    } catch (err) {
+      combatError.value = err instanceof Error ? err.message : '防守架势失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function buyShopItem(offerId: string) {
+    if (isStreaming.value || isCombatActing.value) return
+    isCombatActing.value = true
+    connectionError.value = null
+    try {
+      const resp = await buyShopOffer(offerId)
+      snapshot.value = resp.snapshot
+      if (resp.shop_log) feed.value.push(resp.shop_log)
+      lastTurnFx.value = { seq: Date.now(), stateChanges: resp.state_changes ?? [] }
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '购买失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function leaveShopNode() {
+    if (isStreaming.value || isCombatActing.value) return
+    isCombatActing.value = true
+    connectionError.value = null
+    try {
+      const resp = await leaveShop()
+      snapshot.value = resp.snapshot
+      if (resp.shop_log) feed.value.push(resp.shop_log)
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '离开行商失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function pickTreasureItem(itemId?: string | null) {
+    if (isStreaming.value || isCombatActing.value) return
+    isCombatActing.value = true
+    connectionError.value = null
+    try {
+      const resp = await pickTreasure(itemId ?? null)
+      snapshot.value = resp.snapshot
+      if (resp.treasure_log) feed.value.push(resp.treasure_log)
+      lastTurnFx.value = { seq: Date.now(), stateChanges: resp.state_changes ?? [] }
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '开启宝箱失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function chooseSkillReward(skillId?: string | null, replaceSkillId?: string | null) {
+    if (isStreaming.value || isCombatActing.value) return
+    isCombatActing.value = true
+    connectionError.value = null
+    try {
+      const resp = await pickSkillReward({
+        skill_id: skillId ?? null,
+        replace_skill_id: replaceSkillId ?? null,
+      })
+      snapshot.value = resp.snapshot
+      feed.value.push({
+        id: `sk-rew-${Date.now()}`,
+        role: 'system',
+        text: resp.summary,
+        timestamp: nowTime(),
+      })
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '选择技能奖励失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
   async function runTownAction(
-    actionType: 'camp_rest' | 'resupply' | 'calm_mind' | 'leave_town',
+    actionType: 'camp_rest' | 'resupply' | 'calm_mind' | 'upgrade_skill' | 'leave_town',
+    skillId?: string | null,
   ) {
     if (isStreaming.value || isCombatActing.value) return
     isCombatActing.value = true
     connectionError.value = null
     try {
-      const resp = await submitTownAction(actionType)
+      const resp = await submitTownAction(actionType, skillId ?? null)
       snapshot.value = resp.snapshot
       if (resp.town_log) {
         feed.value.push(resp.town_log)
@@ -608,12 +702,48 @@ export const useGameStore = defineStore('game', () => {
     }
   }
 
-  async function useItem(itemId: string) {
-    inventoryError.value = null
+  async function moveToNode(targetNodeId: string) {
+    if (isStreaming.value || isCombatActing.value || isGameEnded.value) return
+    isCombatActing.value = true
+    connectionError.value = null
     try {
-      snapshot.value = await useInventoryItem(itemId)
+      const resp = await apiMoveToNode(targetNodeId)
+      snapshot.value = resp.snapshot
+      if (resp.move_log) {
+        feed.value.push(resp.move_log)
+      }
+      lastTurnFx.value = {
+        seq: Date.now(),
+        stateChanges: resp.state_changes ?? [],
+      }
+      if (!isCombatActive.value && !isGameEnded.value) {
+        void refreshSuggestions(resp.move_log?.text ?? '')
+      }
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '移动节点失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function useItem(itemId: string) {
+    if (isStreaming.value || isCombatActing.value) return
+    inventoryError.value = null
+    isCombatActing.value = true
+    try {
+      if (isCombatActive.value) {
+        const placed = snapshot.value?.player?.inventory?.items?.find(
+          (p) => p.item.item_id === itemId,
+        )
+        const resp = await combatUseItem(itemId)
+        _recordCombatAction(`道具·${placed?.item.name ?? itemId}`, resp)
+      } else {
+        snapshot.value = await useInventoryItem(itemId)
+      }
     } catch (err) {
       inventoryError.value = err instanceof Error ? err.message : '使用失败'
+    } finally {
+      isCombatActing.value = false
     }
   }
 
@@ -702,12 +832,15 @@ export const useGameStore = defineStore('game', () => {
   }
 
   function backToHome() {
-    if (isStreaming.value) return
+    if (isStreaming.value || isCombatActing.value) return
+    if (!isCombatActive.value) {
+      combatViewOpen.value = false
+    }
     activeView.value = 'home'
   }
 
   async function resetWorld() {
-    if (isStreaming.value) return
+    if (isStreaming.value || isCombatActing.value) return
     isLoading.value = true
     connectionError.value = null
     try {
@@ -735,7 +868,7 @@ export const useGameStore = defineStore('game', () => {
 
   async function sendAction(userInput: string) {
     const text = userInput.trim()
-    if (!text || isStreaming.value) return
+    if (!text || isStreaming.value || isCombatActing.value) return
 
     connectionError.value = null
     isStreaming.value = true
@@ -854,9 +987,15 @@ export const useGameStore = defineStore('game', () => {
     sendCombatAction,
     performCombatAttack,
     performCombatSkill,
+    performCombatDefend,
     performCombatUseItem,
     chooseEventOption,
     runTownAction,
+    buyShopItem,
+    leaveShopNode,
+    pickTreasureItem,
+    chooseSkillReward,
+    moveToNode,
     bootstrap,
     refreshSuggestions,
     saveCharacter,

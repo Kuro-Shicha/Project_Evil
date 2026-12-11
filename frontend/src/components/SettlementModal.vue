@@ -34,7 +34,9 @@ const isVictory = computed(() => store.isVictory)
 
 const visitedCount = computed(() => allNodes.value.filter((n) => n.visited).length)
 const resolvedCount = computed(() => allNodes.value.filter((n) => n.event_resolved).length)
-const totalTurns = computed(() => store.feed.filter((i) => i.role === 'player').length)
+const totalTurns = computed(
+  () => store.feed.filter((i) => i.role === 'player' || i.role === 'combat').length,
+)
 const itemCount = computed(() => player.value?.inventory?.items.length ?? 0)
 
 const rollStats = computed(() => {
@@ -42,10 +44,18 @@ const rollStats = computed(() => {
   let success = 0
   let critSuccess = 0
   let critFailure = 0
+  const playerName = player.value?.name
   for (const item of store.feed) {
     for (const r of item.rolls ?? []) {
-      // 仅统计玩家自身掷骰（或未标注行动者的旧记录）
-      if (r.actor_name && player.value && r.actor_name !== player.value.name) continue
+      // 统计玩家自身及其技能/事件/额外骰检定（兼容 "Name" 与 "Name(技能/方案)"）
+      if (
+        r.actor_name &&
+        playerName &&
+        r.actor_name !== playerName &&
+        !r.actor_name.startsWith(`${playerName}(`)
+      ) {
+        continue
+      }
       total += 1
       if (r.outcome === 'critical_success') {
         critSuccess += 1
@@ -61,8 +71,10 @@ const rollStats = computed(() => {
 })
 
 const finalNarrative = computed(() => {
-  const lastDm = [...store.feed].reverse().find((i) => i.role === 'dm' && i.text.trim())
-  return lastDm?.text ?? '你在冒险途中耗尽了最后一点生命力。'
+  const lastEntry = [...store.feed]
+    .reverse()
+    .find((i) => (i.role === 'dm' || i.role === 'combat') && i.text.trim())
+  return lastEntry?.text ?? '你在冒险途中耗尽了最后一点生命力。'
 })
 
 async function handleRestart() {

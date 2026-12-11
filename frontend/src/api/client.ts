@@ -178,6 +178,62 @@ export async function deleteWorldTemplate(worldId: string): Promise<void> {
   )
 }
 
+// ==================== 世界书 / RAG Lorebook CRUD ====================
+
+export interface LoreChunkItem {
+  chunk_id: string
+  doc_name: string
+  title: string
+  content: string
+  visibility: 'public' | 'gm_only'
+  embedding_model: string
+  embedding_dim: number
+  updated_at: string
+}
+
+export function fetchWorldLore(worldId: string): Promise<{
+  world_id: string
+  chunks: LoreChunkItem[]
+}> {
+  return requestJson(
+    `/api/game/worlds/${encodeURIComponent(worldId)}/lore`,
+    '获取世界书失败',
+  )
+}
+
+export function upsertWorldLore(
+  worldId: string,
+  payload: {
+    doc_name: string
+    content: string
+    visibility: 'public' | 'gm_only'
+  },
+): Promise<{
+  world_id: string
+  doc_name: string
+  chunk_count: number
+  embedded: boolean
+  embedding_model: string
+}> {
+  return requestJson(
+    `/api/game/worlds/${encodeURIComponent(worldId)}/lore`,
+    '保存世界书失败',
+    { method: 'POST', body: payload },
+  )
+}
+
+export function deleteWorldLore(
+  worldId: string,
+  docName?: string,
+): Promise<{ world_id: string; doc_name: string | null; deleted_count: number }> {
+  const qs = docName ? `?doc_name=${encodeURIComponent(docName)}` : ''
+  return requestJson(
+    `/api/game/worlds/${encodeURIComponent(worldId)}/lore${qs}`,
+    '删除世界书失败',
+    { method: 'DELETE' },
+  )
+}
+
 // ==================== LLM 配置 CRUD & 切换 ====================
 
 export function fetchLLMConfigs(): Promise<{
@@ -343,6 +399,76 @@ export function combatCastSkill(payload: {
   })
 }
 
+export function combatDefend(): Promise<CombatActionResponse> {
+  return requestJson('/api/game/combat/defend', '防守架势失败', {
+    method: 'POST',
+  })
+}
+
+export function buyShopOffer(offerId: string): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  shop_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/shop/buy', '购买商品失败', {
+    method: 'POST',
+    body: { offer_id: offerId },
+  })
+}
+
+export function leaveShop(): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  shop_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/shop/leave', '离开行商失败', {
+    method: 'POST',
+  })
+}
+
+export function pickTreasure(itemId?: string | null): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  treasure_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/treasure/pick', '选取遗物失败', {
+    method: 'POST',
+    body: { item_id: itemId ?? null },
+  })
+}
+
+export function pickSkillReward(payload: {
+  skill_id?: string | null
+  replace_skill_id?: string | null
+}): Promise<{ summary: string; snapshot: GameSnapshot }> {
+  return requestJson('/api/game/skills/reward/pick', '选择技能奖励失败', {
+    method: 'POST',
+    body: {
+      skill_id: payload.skill_id ?? null,
+      replace_skill_id: payload.replace_skill_id ?? null,
+    },
+  })
+}
+
+export function moveToNode(targetNodeId: string): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  move_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/move', '移动节点失败', {
+    method: 'POST',
+    body: { target_node_id: targetNodeId },
+  })
+}
+
 export function submitEventChoice(choiceId: string): Promise<{
   result: Record<string, unknown>
   rolls: CombatActionResponse['rolls']
@@ -357,7 +483,8 @@ export function submitEventChoice(choiceId: string): Promise<{
 }
 
 export function submitTownAction(
-  actionType: 'camp_rest' | 'resupply' | 'calm_mind' | 'leave_town',
+  actionType: 'camp_rest' | 'resupply' | 'calm_mind' | 'upgrade_skill' | 'leave_town',
+  skillId?: string | null,
 ): Promise<{
   result: Record<string, unknown>
   rolls: CombatActionResponse['rolls']
@@ -367,7 +494,7 @@ export function submitTownAction(
 }> {
   return requestJson('/api/game/town/action', '执行城镇整备失败', {
     method: 'POST',
-    body: { action_type: actionType },
+    body: { action_type: actionType, skill_id: skillId ?? null },
   })
 }
 

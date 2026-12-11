@@ -24,11 +24,11 @@ function syncCanvasSize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(300, Math.floor(containerRef.value.clientWidth))
   const h = Math.max(200, Math.floor(containerRef.value.clientHeight))
+  // 使用 Phaser 原生 scale.setZoom(1 / dpr) + resize(w * dpr, h * dpr)，
+  // 确保 ScaleManager.displayScale 与 CSS 尺寸严格同步，彻底消除 HiDPI 点击位置偏移
+  game.scale.setZoom(1 / dpr)
   game.scale.resize(Math.round(w * dpr), Math.round(h * dpr))
-  if (game.canvas) {
-    game.canvas.style.width = `${w}px`
-    game.canvas.style.height = `${h}px`
-  }
+  game.scale.updateBounds()
   scene.setViewport(w, h, dpr)
 }
 
@@ -39,9 +39,9 @@ onMounted(() => {
   const h = Math.max(200, Math.floor(containerRef.value.clientHeight))
 
   scene = new WorldScene()
-  scene.setNodeClickHandler((nodeId: string, nodeName: string, visited: boolean) => {
-    if (store.isStreaming) return
-    store.sendAction(visited ? `前往${nodeName}` : `探索${nodeName}（${nodeId}）`)
+  scene.setNodeClickHandler((nodeId: string) => {
+    if (store.isStreaming || store.isCombatActing || store.isGameEnded) return
+    void store.moveToNode(nodeId)
   })
 
   game = new Phaser.Game({
@@ -57,6 +57,7 @@ onMounted(() => {
     },
     scale: {
       mode: Phaser.Scale.NONE,
+      zoom: 1 / dpr,
     },
     scene: [scene],
   })
@@ -122,8 +123,8 @@ function focusPlayer() {
       </div>
     </div>
 
-    <!-- 右上角战斗敌情入口 -->
-    <div v-if="aliveEnemyCount > 0" class="absolute right-3.5 top-3">
+    <!-- 右上角战斗敌情入口（仅存活战斗中展示） -->
+    <div v-if="store.isCombatActive && aliveEnemyCount > 0" class="absolute right-3.5 top-3">
       <button
         type="button"
         class="inline-flex items-center gap-1.5 border-2 border-white bg-[#ff004d] px-2.5 py-1 text-[11px] font-bold text-white shadow-[4px_4px_0_#ffec27] hover:bg-[#29adff] active:translate-x-[4px] active:translate-y-[4px] active:shadow-none"

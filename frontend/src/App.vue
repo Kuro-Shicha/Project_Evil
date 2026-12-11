@@ -17,6 +17,7 @@ import LootModal from './components/LootModal.vue'
 import NarrativeFeed from './components/NarrativeFeed.vue'
 import PhaserStage from './components/PhaserStage.vue'
 import SettlementModal from './components/SettlementModal.vue'
+import SkillRewardModal from './components/SkillRewardModal.vue'
 import HomeHub from './components/home/HomeHub.vue'
 import { useGameStore } from './stores/gameStore'
 import { type NodeType } from './types/game'
@@ -133,6 +134,12 @@ onMounted(() => {
           class="font-mono-rpg flex items-center gap-2 text-[11px]"
         >
           <span
+            class="border-2 border-[#ffec27] bg-[#ffec27]/15 px-1.5 py-0.5 font-bold text-[#ffec27]"
+            title="远征金币（可在行商补给站购买遗物、补给或净化服务）"
+          >
+            金币 {{ player.gold ?? 0 }}
+          </span>
+          <span
             class="border-2 px-1.5 py-0.5 font-bold"
             :class="
               (player.supplies ?? 0) <= 2
@@ -205,7 +212,7 @@ onMounted(() => {
 
         <button
           type="button"
-          :disabled="store.isStreaming || store.isLoading"
+          :disabled="store.isStreaming || store.isLoading || store.isCombatActing"
           title="重置当前对局"
           class="crpg-btn-ghost crpg-btn-ghost-on-dark inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-40"
           @click="store.resetWorld()"
@@ -216,7 +223,7 @@ onMounted(() => {
 
         <button
           type="button"
-          :disabled="store.isStreaming"
+          :disabled="store.isStreaming || store.isCombatActing"
           class="crpg-btn-ghost crpg-btn-ghost-on-dark inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-40"
           @click="store.backToHome()"
         >
@@ -251,6 +258,7 @@ onMounted(() => {
     </div>
 
     <LootModal />
+    <SkillRewardModal />
     <SettlementModal
       :open="showSettlement"
       @close="settlementDismissed = true"

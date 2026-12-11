@@ -18,8 +18,10 @@ interface LayoutNode extends NodeSummary {
 }
 
 const NODE_PALETTE: Record<NodeType, { hex: number; css: string; glyph: string; label: string }> = {
-  town: { hex: 0x4e8f6d, css: '#98d8b7', glyph: '营', label: '城镇' },
-  event: { hex: 0xc8a05a, css: '#ebcd91', glyph: '奇', label: '事件' },
+  town: { hex: 0x4e8f6d, css: '#98d8b7', glyph: '营', label: '营火' },
+  shop: { hex: 0x29adff, css: '#7cd0ff', glyph: '商', label: '行商' },
+  treasure: { hex: 0xffec27, css: '#ffec27', glyph: '宝', label: '宝箱' },
+  event: { hex: 0xc8a05a, css: '#ebcd91', glyph: '奇', label: '奇遇' },
   combat: { hex: 0xc2414b, css: '#f2a6ac', glyph: '战', label: '战斗' },
 }
 
@@ -87,6 +89,22 @@ export class WorldScene extends Phaser.Scene {
     }
   }
 
+  private get scrollOriginOffsetX(): number {
+    return (-this.logicalW * (this.dpr - 1)) / 2
+  }
+
+  private get scrollOriginOffsetY(): number {
+    return (-this.logicalH * (this.dpr - 1)) / 2
+  }
+
+  private getLayerX(layerIdx: number, maxLayer: number): number {
+    const neededW = PAD_X * 2 + maxLayer * COL_SPACING
+    if (neededW <= this.logicalW && maxLayer > 0) {
+      return PAD_X + (layerIdx / maxLayer) * (this.logicalW - PAD_X * 2)
+    }
+    return PAD_X + layerIdx * COL_SPACING
+  }
+
   public focusCurrentNode(immediate = false) {
     if (!this.sys || !this.sys.isActive()) return
     const curId = this.lastSnapshot?.current_node?.node_id
@@ -95,8 +113,8 @@ export class WorldScene extends Phaser.Scene {
     // 略微向右偏移，把前方 2~3 层待选路线完整留在视野内
     const desiredCenterX = pos.x + Math.min(180, this.logicalW * 0.22)
     const desiredCenterY = pos.y
-    const targetScrollX = this.clampScrollX(desiredCenterX - this.logicalW / 2)
-    const targetScrollY = this.clampScrollY(desiredCenterY - this.logicalH / 2)
+    const targetScrollX = this.clampScrollX(desiredCenterX - (this.logicalW * this.dpr) / 2)
+    const targetScrollY = this.clampScrollY(desiredCenterY - (this.logicalH * this.dpr) / 2)
 
     if (immediate) {
       this.cameras.main.setScroll(targetScrollX, targetScrollY)
@@ -129,6 +147,8 @@ export class WorldScene extends Phaser.Scene {
 
   private bindCameraControls() {
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      // 每次交互前刷新 canvasBounds，避免页面布局变动导致点击坐标偏移
+      this.scale.updateBounds()
       this.isDragging = true
       this.dragMoved = false
       this.dragStartX = pointer.x
@@ -164,13 +184,15 @@ export class WorldScene extends Phaser.Scene {
   }
 
   private clampScrollX(val: number): number {
-    const maxScroll = Math.max(0, this.worldW - this.logicalW)
-    return Math.max(0, Math.min(maxScroll, val))
+    const minScroll = this.scrollOriginOffsetX
+    const maxScroll = minScroll + Math.max(0, this.worldW - this.logicalW)
+    return Math.max(minScroll, Math.min(maxScroll, val))
   }
 
   private clampScrollY(val: number): number {
-    const maxScroll = Math.max(0, this.worldH - this.logicalH)
-    return Math.max(0, Math.min(maxScroll, val))
+    const minScroll = this.scrollOriginOffsetY
+    const maxScroll = minScroll + Math.max(0, this.worldH - this.logicalH)
+    return Math.max(minScroll, Math.min(maxScroll, val))
   }
 
   private get textRes(): number {
@@ -182,11 +204,11 @@ export class WorldScene extends Phaser.Scene {
     this.bgGraphics.fillStyle(0x0b0a09, 1)
     this.bgGraphics.fillRect(0, 0, w, h)
 
-    // 每层 1px 淡竖线标尺，帮助玩家对比纵向路线
+    // 每层 1px 淡竖线标尺，与实际节点 X 坐标严格对齐
     if (maxLayer > 0) {
       this.bgGraphics.lineStyle(1, 0xe2ceae, 0.06)
       for (let i = 0; i <= maxLayer; i += 1) {
-        const lx = PAD_X + i * COL_SPACING
+        const lx = this.getLayerX(i, maxLayer)
         this.bgGraphics.lineBetween(lx, 24, lx, h - 24)
       }
     }
@@ -261,9 +283,9 @@ export class WorldScene extends Phaser.Scene {
     // 2. 节点渲染（逐步揭示当前层 + 前方 2 层的类型、风险、奖励与补给消耗）
     this.mapLayer.removeAll(true)
 
-    // 顶部层级刻度（L1, L2...）
+    // 顶部层级刻度（L1, L2... 与节点 X 坐标严格对齐）
     for (let i = 0; i <= maxLayer; i += 1) {
-      const lx = PAD_X + i * COL_SPACING
+      const lx = this.getLayerX(i, maxLayer)
       const layerLabel = this.add
         .text(lx, 18, i === maxLayer ? '终局' : `L${i + 1}`, {
           fontSize: '10px',
@@ -277,17 +299,20 @@ export class WorldScene extends Phaser.Scene {
 
     for (const node of layoutNodes) {
       const isCurrent = curNode?.node_id === node.node_id
-      const isReachable = neighborIds.has(node.node_id) && canMove
+      const isLocked = Boolean(node.is_locked)
+      const isReachable = neighborIds.has(node.node_id) && canMove && !isLocked
+      const isLockedNeighbor = neighborIds.has(node.node_id) && isLocked
       const isBoss = Boolean(node.is_boss_node)
       const isElite = node.risk_level === 'elite' || node.special_tag === 'elite'
       const nodeLayer = node.layer ?? 0
-      const isScouted =
-        node.visited || isCurrent || isReachable || isBoss || nodeLayer <= curLayer + 2
+      // 杀戮尖塔 / 集成战略式全图明牌路线预览：所有层的节点类型与风险一目了然，方便全局规划路线
+      const isScouted = true
+      const isPastLayer = nodeLayer < curLayer && !isCurrent && !isReachable
 
       const palette = NODE_PALETTE[node.node_type] ?? NODE_PALETTE.event
-      const accentHex = isBoss || isElite ? 0xe35d67 : palette.hex
-      const accentCss = isBoss || isElite ? '#f2a6ac' : palette.css
-      const nodeAlpha = isCurrent || isReachable ? 1 : node.visited ? 0.85 : isScouted ? 0.78 : 0.32
+      const accentHex = isLocked ? 0x8d8273 : isBoss || isElite ? 0xe35d67 : palette.hex
+      const accentCss = isLocked ? '#b8a995' : isBoss || isElite ? '#f2a6ac' : palette.css
+      const nodeAlpha = isCurrent || isReachable ? 1 : isPastLayer ? 0.38 : isLockedNeighbor ? 0.85 : 0.82
 
       const container = this.add.container(node.x, node.y)
 
@@ -300,7 +325,7 @@ export class WorldScene extends Phaser.Scene {
       }
 
       const size = isBoss ? 34 : isCurrent ? 32 : 28
-      const strokeColor = isCurrent ? 0xebcd91 : isScouted ? accentHex : 0x5c5247
+      const strokeColor = isCurrent ? 0xebcd91 : isLocked ? 0x8d8273 : isScouted ? accentHex : 0x5c5247
       const fillBg = isCurrent ? 0x241d12 : isElite || isBoss ? 0x1c1012 : 0x12110f
 
       const box = this.add
@@ -308,8 +333,8 @@ export class WorldScene extends Phaser.Scene {
         .setStrokeStyle(isCurrent || isBoss ? 2 : 1.5, strokeColor, nodeAlpha)
       container.add(box)
 
-      // 节点类型单字标识（逐步揭示：视野内直接显示 营/奇/战/精/终）
-      const glyphChar = isBoss ? '终' : !isScouted ? '?' : isElite ? '精' : palette.glyph
+      // 节点类型单字标识（上锁节点显示“锁”）
+      const glyphChar = isLocked ? '锁' : isBoss ? '终' : !isScouted ? '?' : isElite ? '精' : palette.glyph
       const glyph = this.add
         .text(0, 0, glyphChar, {
           fontSize: '12px',
@@ -324,7 +349,7 @@ export class WorldScene extends Phaser.Scene {
 
       // 节点主标题
       const displayName =
-        node.visited || isCurrent || isReachable
+        node.visited || isCurrent || isReachable || isLockedNeighbor
           ? node.node_name
           : isBoss
             ? '终局首领'
@@ -346,8 +371,20 @@ export class WorldScene extends Phaser.Scene {
         .setAlpha(nodeAlpha)
       container.add(nameText)
 
-      // 路线取舍副标签（风险 / 奖励倾向 / 补给消耗）
-      if (isScouted && !node.visited && !isCurrent) {
+      // 路线取舍副标签（风险 / 奖励倾向 / 补给消耗 / 上锁钥匙提示 / 回头路消耗）
+      if (isLocked && isScouted && !isCurrent) {
+        const lockLabel = node.required_key ? `需:${node.required_key}` : '已上锁'
+        const lockText = this.add
+          .text(0, 38, lockLabel, {
+            fontSize: '9.5px',
+            color: '#ffec27',
+            fontFamily: UI_FONT_MONO,
+            resolution: this.textRes,
+          })
+          .setOrigin(0.5)
+          .setAlpha(0.9)
+        container.add(lockText)
+      } else if (isScouted && !node.visited && !isCurrent) {
         const subTag = this.buildSubTag(node)
         if (subTag) {
           const subText = this.add
@@ -361,6 +398,17 @@ export class WorldScene extends Phaser.Scene {
             .setAlpha(isReachable ? 0.95 : 0.72)
           container.add(subText)
         }
+      } else if (node.visited && isReachable && !isCurrent && (node.supply_cost ?? 0) > 0) {
+        const backtrackText = this.add
+          .text(0, 38, '已探索 · -1粮', {
+            fontSize: '9.5px',
+            color: '#8d8273',
+            fontFamily: UI_FONT_MONO,
+            resolution: this.textRes,
+          })
+          .setOrigin(0.5)
+          .setAlpha(0.85)
+        container.add(backtrackText)
       }
 
       if (isReachable) {
@@ -413,9 +461,19 @@ export class WorldScene extends Phaser.Scene {
 
   public playTurnFx(fx: TurnFxPayload) {
     if (!this.sys || !this.sys.isActive()) return
+    // 若本回合包含节点移动，优先在目标节点位置弹出飘字（避免 SSE 中 turn_result 早于 snapshot 导致飘在旧节点）
+    let targetNodeId = this.lastPlayerNodeId
+    const moveChange = fx.stateChanges.find((ch) => ch.field === 'current_node' && ch.after)
+    if (moveChange && this.lastSnapshot) {
+      const afterVal = String(moveChange.after)
+      const matched = this.lastSnapshot.all_nodes?.find(
+        (n) => n.node_id === afterVal || n.node_name === afterVal,
+      )
+      if (matched) targetNodeId = matched.node_id
+    }
     const playerPos =
-      this.lastPlayerNodeId && this.nodePositions.has(this.lastPlayerNodeId)
-        ? this.nodePositions.get(this.lastPlayerNodeId)!
+      targetNodeId && this.nodePositions.has(targetNodeId)
+        ? this.nodePositions.get(targetNodeId)!
         : { x: this.logicalW * 0.5, y: this.logicalH * 0.5 }
 
     let offsetIdx = 0
@@ -491,10 +549,7 @@ export class WorldScene extends Phaser.Scene {
 
     const result: LayoutNode[] = []
     for (const [layerIdx, list] of layers.entries()) {
-      const x =
-        neededW <= this.logicalW && maxLayer > 0
-          ? PAD_X + (layerIdx / maxLayer) * (this.logicalW - PAD_X * 2)
-          : PAD_X + layerIdx * COL_SPACING
+      const x = this.getLayerX(layerIdx, maxLayer)
 
       const span = Math.max(ROW_SPACING, Math.min(115, (worldH - PAD_Y * 2) / Math.max(1, list.length - 1)))
       const totalH = (list.length - 1) * (list.length > 1 ? span : 0)

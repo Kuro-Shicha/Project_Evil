@@ -10,6 +10,7 @@ import {
   Heart,
   Map,
   Send,
+  Shield,
   Skull,
   Sparkles,
   Sword,
@@ -24,6 +25,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import {
   ATTR_LABELS,
+  SYNERGY_ROLE_META,
   type Entity,
   type PlacedItem,
   type Skill,
@@ -148,7 +150,7 @@ const latestEntityDeltas = computed(() => {
     if (!ch.entity_id || typeof ch.delta !== 'number' || ch.delta === 0) continue
     if (ch.field === 'hp' || ch.field === 'mp') {
       if (!map[ch.entity_id]) map[ch.entity_id] = {}
-      map[ch.entity_id][ch.field] = ch.delta
+      map[ch.entity_id][ch.field] = (map[ch.entity_id][ch.field] ?? 0) + ch.delta
     }
   }
   return map
@@ -168,9 +170,45 @@ watch(
   },
 )
 
+function isSkillSynergyReady(skill: Skill): boolean {
+  if (!player.value || (skill.current_cooldown ?? 0) > 0) return false
+  const role = skill.synergy_role ?? 'setup'
+  if (role === 'detonate') {
+    const tgt = selectedTarget.value
+    return Boolean(
+      tgt && tgt.status_effects.some((ef) => Object.values(ef.modifier || {}).some((v) => v < 0)),
+    )
+  }
+  if (role === 'echo') {
+    return Boolean(player.value.last_skill_id && player.value.last_skill_id !== skill.skill_id)
+  }
+  if (role === 'sustain') {
+    const hasBuff = player.value.status_effects.some((ef) =>
+      Object.values(ef.modifier || {}).some((v) => v > 0),
+    )
+    return (
+      hasBuff ||
+      Boolean(player.value.last_skill_id && player.value.last_skill_id !== skill.skill_id)
+    )
+  }
+  return false
+}
+
+function effectiveSkillMpCost(skill: Skill): number {
+  if (
+    skill.synergy_role === 'echo' &&
+    player.value?.last_skill_id &&
+    player.value.last_skill_id !== skill.skill_id
+  ) {
+    return Math.max(2, Math.floor(skill.mp_cost / 2))
+  }
+  return skill.mp_cost
+}
+
 function canCastSkill(skill: Skill): boolean {
   if (!canAct.value || !player.value) return false
-  if (player.value.mp < skill.mp_cost) return false
+  if ((skill.current_cooldown ?? 0) > 0) return false
+  if (player.value.mp < effectiveSkillMpCost(skill)) return false
   if (skill.target_type === 'enemy' && !selectedTarget.value) return false
   return true
 }
@@ -634,6 +672,22 @@ function triggerItem(placed: PlacedItem) {
               </span>
             </div>
 
+            <!-- 敌人下回合明牌意图预告（杀戮尖塔式战术决策依据） -->
+            <div
+              v-if="enemy.is_alive && enemy.next_intent"
+              class="mt-2 flex items-center justify-between border-2 border-[#1a1c2c] px-2 py-1 text-[11px] font-bold"
+              :class="
+                enemy.next_intent.estimated_damage > 0
+                  ? 'bg-[#ff004d] text-white'
+                  : enemy.next_intent.action_type === 'guard_recover'
+                    ? 'bg-[#00e436] text-[#1a1c2c]'
+                    : 'bg-[#ffec27] text-[#1a1c2c]'
+              "
+            >
+              <span>意图：{{ enemy.next_intent.label }}</span>
+              <span class="font-mono-rpg text-[10.5px]">{{ enemy.next_intent.summary }}</span>
+            </div>
+
             <!-- 敌人血条 + 浮动伤害值 -->
             <div class="mt-2">
               <div class="mb-1 flex items-center justify-between text-[11px]">
@@ -747,7 +801,19 @@ function triggerItem(placed: PlacedItem) {
           <span class="font-mono-rpg text-[10.5px] opacity-60">10MP</span>
         </button>
 
-        <!-- 技能快捷按钮 -->
+        <button
+          type="button"
+          :disabled="!canAct"
+          title="防守架势：本回合受击伤害减半，恢复 +8 MP，降低 5 点压力"
+          class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] bg-[#ffec27] px-2.5 py-1 font-bold text-[#1a1c2c] shadow-[2px_2px_0_#1a1c2c] hover:bg-[#00e436] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
+          @click="store.performCombatDefend()"
+        >
+          <Shield class="h-3.5 w-3.5" />
+          防守架势
+          <span class="font-mono-rpg text-[10.5px] opacity-75">减伤50%</span>
+        </button>
+
+        <!-- 技能快捷按钮（含联动定位、实时连携高亮与冷却提示） -->
         <template v-if="skills.length > 0">
           <span class="mx-1 h-4 w-0.5 bg-[#1a1c2c]/20" />
           <button
@@ -755,25 +821,53 @@ function triggerItem(placed: PlacedItem) {
             :key="skill.skill_id"
             type="button"
             :disabled="!canCastSkill(skill)"
-            :title="`${skill.name}（${ATTR_LABELS[skill.attr_name] ?? skill.attr_name} · ${skill.mp_cost}MP）\n${skill.description}`"
-            class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] bg-[#29adff] px-2.5 py-1 font-bold text-white shadow-[2px_2px_0_#1a1c2c] hover:bg-[#1a1c2c] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
+            :title="`${skill.name}（${ATTR_LABELS[skill.attr_name] ?? skill.attr_name} · ${effectiveSkillMpCost(skill)}MP · 冷却${skill.cooldown ?? 1}回合）\n[${SYNERGY_ROLE_META[skill.synergy_role ?? 'setup'].label}] ${SYNERGY_ROLE_META[skill.synergy_role ?? 'setup'].hint}\n${skill.description}`"
+            class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] px-2.5 py-1 font-bold shadow-[2px_2px_0_#1a1c2c] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
+            :class="
+              isSkillSynergyReady(skill)
+                ? 'bg-[#ffec27] text-[#1a1c2c] hover:bg-[#ff004d] hover:text-white'
+                : 'bg-[#29adff] text-white hover:bg-[#1a1c2c]'
+            "
             @click="triggerSkill(skill)"
           >
             <Wand2 class="h-3 w-3" />
-            {{ skill.name }}
-            <span class="font-mono-rpg text-[10.5px] opacity-80">{{ skill.mp_cost }}MP</span>
+            <span>{{ skill.name }}</span>
+            <span
+              v-if="(skill.current_cooldown ?? 0) > 0"
+              class="font-mono-rpg bg-[#1a1c2c] px-1 text-[10px] text-[#ffec27]"
+            >
+              CD:{{ skill.current_cooldown }}
+            </span>
+            <template v-else>
+              <span
+                v-if="isSkillSynergyReady(skill)"
+                class="bg-[#ff004d] px-1 text-[9.5px] text-white"
+              >
+                {{ skill.synergy_role === 'detonate' ? '可引爆!' : '连携!' }}
+              </span>
+              <span class="font-mono-rpg text-[10.5px] opacity-80">
+                {{ effectiveSkillMpCost(skill) }}MP
+              </span>
+            </template>
           </button>
         </template>
 
-        <!-- 消耗品快捷按钮 -->
+        <!-- 消耗品快捷按钮（每回合限 1 次快速动作，不消耗主行动） -->
         <template v-if="consumables.length > 0">
           <span class="mx-1 h-4 w-0.5 bg-[#1a1c2c]/20" />
+          <span class="font-mono-rpg text-[10px] font-bold text-[#1a1c2c]/60">
+            {{ player.combat_item_used_this_turn ? '快速道具(0/1)' : '快速道具(1/1)' }}
+          </span>
           <button
             v-for="placed in consumables"
             :key="placed.item.item_id"
             type="button"
-            :disabled="!canAct"
-            :title="placed.item.description"
+            :disabled="!canAct || Boolean(player.combat_item_used_this_turn)"
+            :title="
+              player.combat_item_used_this_turn
+                ? '本回合已使用过快速道具，请先执行主行动'
+                : `${placed.item.description}（快速动作，不结束回合）`
+            "
             class="inline-flex items-center gap-1 border-2 border-[#1a1c2c] bg-[#00e436] px-2.5 py-1 font-bold text-[#1a1c2c] shadow-[2px_2px_0_#1a1c2c] hover:bg-[#ffec27] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
             @click="triggerItem(placed)"
           >

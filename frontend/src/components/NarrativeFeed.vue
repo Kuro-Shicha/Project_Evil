@@ -13,7 +13,9 @@ import {
 import { computed, nextTick, ref, watch } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import { ATTR_LABELS, EVENT_TYPE_META, type EventChoice } from '../types/game'
+import { formatMods } from '../utils/gameFormat'
 import DiceRollStage from './DiceRollStage.vue'
+import PixelIcon from './PixelIcon.vue'
 import RollAndDiffPanel from './RollAndDiffPanel.vue'
 
 const emit = defineEmits<{
@@ -24,11 +26,13 @@ const store = useGameStore()
 const inputText = ref('')
 const scrollRef = ref<HTMLElement | null>(null)
 
-// 像素风事件类型徽章（实色填充，替代 types 里的旧暗色 badgeClass）
+// 像素风事件类型徽章（实色填充）
 const EVENT_PIXEL_BADGE: Record<string, string> = {
   rest: 'bg-[#00e436] text-[#1a1c2c]',
   encounter: 'bg-[#ffec27] text-[#1a1c2c]',
   combat: 'bg-[#ff004d] text-white',
+  shop: 'bg-[#29adff] text-[#1a1c2c]',
+  treasure: 'bg-[#ffec27] text-[#1a1c2c]',
 }
 const isDead = computed(() => store.isDefeat)
 const isVictory = computed(() => store.isVictory)
@@ -36,6 +40,10 @@ const isEnded = computed(() => store.isGameEnded)
 const currentNode = computed(() => store.snapshot?.current_node ?? null)
 const activeEvent = computed(() => currentNode.value?.active_event ?? null)
 const playerSupplies = computed(() => store.snapshot?.player?.supplies ?? 0)
+const playerGold = computed(() => store.snapshot?.player?.gold ?? 0)
+const upgradableSkills = computed(() =>
+  (store.snapshot?.player?.skills ?? []).filter((s) => !s.name.endsWith('+')),
+)
 const townServicesLeft = computed(() => {
   if (!currentNode.value) return 0
   const limit = currentNode.value.town_services_limit ?? 2
@@ -220,6 +228,109 @@ function useHint(hint: string) {
             >
               <div class="font-bold text-[#1a1c2c]">静心减压</div>
               <div class="text-[10px] text-[#1a1c2c]/65">-40压力 +30%蓝</div>
+            </button>
+          </div>
+          <!-- 营火磨砺战技（强化 1 个已习得技能） -->
+          <div
+            v-if="upgradableSkills.length > 0 && townServicesLeft > 0"
+            class="flex flex-wrap items-center gap-1.5 pt-1"
+          >
+            <span class="text-[10px] font-bold text-[#ff004d]">磨砺战技：</span>
+            <button
+              v-for="sk in upgradableSkills"
+              :key="`upg-${sk.skill_id}`"
+              type="button"
+              :disabled="store.isStreaming || store.isCombatActing || isEnded"
+              class="border-2 border-[#1a1c2c] bg-[#ffec27] px-2 py-0.5 text-[10.5px] font-bold text-[#1a1c2c] hover:bg-[#ff004d] hover:text-white disabled:opacity-40"
+              @click="store.runTownAction('upgrade_skill', sk.skill_id)"
+            >
+              强化「{{ sk.name }}」
+            </button>
+          </div>
+        </div>
+
+        <!-- 行商补给站（零延迟金币消费界面） -->
+        <div
+          v-else-if="!currentNode.event_resolved && activeEvent.event_type === 'shop'"
+          class="mt-2.5 space-y-2 border-t border-[#1a1c2c]/15 pt-2"
+        >
+          <div class="flex items-center justify-between text-[11px] font-bold">
+            <span class="text-[#1a1c2c]">当前持有金币：<strong class="font-mono-rpg text-[#ff004d]">{{ playerGold }}</strong></span>
+            <button
+              type="button"
+              :disabled="store.isStreaming || store.isCombatActing || isEnded"
+              class="border-2 border-[#1a1c2c] bg-white px-2 py-0.5 text-[10.5px] font-bold text-[#1a1c2c] hover:bg-[#29adff] hover:text-white disabled:opacity-40"
+              @click="store.leaveShopNode()"
+            >
+              离开行商启程
+            </button>
+          </div>
+          <div class="space-y-1.5">
+            <div
+              v-for="offer in activeEvent.shop_offers ?? []"
+              :key="offer.offer_id"
+              class="flex items-center justify-between gap-2 border-2 border-[#1a1c2c] bg-white px-2.5 py-1.5 text-xs"
+              :class="offer.purchased ? 'opacity-45' : ''"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5 font-bold text-[#1a1c2c]">
+                  <PixelIcon v-if="offer.item?.icon" :icon="offer.item.icon" :size="18" />
+                  <span class="truncate">{{ offer.label }}</span>
+                </div>
+                <div class="truncate text-[10px] text-[#1a1c2c]/65">
+                  {{ offer.item && Object.keys(offer.item.modifiers || {}).length ? formatMods(offer.item.modifiers) : offer.description }}
+                </div>
+              </div>
+              <button
+                type="button"
+                :disabled="offer.purchased || playerGold < offer.price || store.isStreaming || store.isCombatActing || isEnded"
+                class="font-mono-rpg shrink-0 border-2 border-[#1a1c2c] px-2.5 py-1 text-[10.5px] font-bold disabled:opacity-40"
+                :class="
+                  offer.purchased
+                    ? 'bg-[#f4f4f4] text-[#1a1c2c]/50'
+                    : 'bg-[#ffec27] text-[#1a1c2c] hover:bg-[#00e436]'
+                "
+                @click="store.buyShopItem(offer.offer_id)"
+              >
+                {{ offer.purchased ? '已售罄' : `${offer.price} 金` }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 遗物宝箱（得偿所愿：3 选 1 异形道具或折换金币补给） -->
+        <div
+          v-else-if="!currentNode.event_resolved && activeEvent.event_type === 'treasure'"
+          class="mt-2.5 space-y-2 border-t border-[#1a1c2c]/15 pt-2"
+        >
+          <div class="flex items-center justify-between text-[11px] font-bold">
+            <span class="text-[#1a1c2c]">挑选 1 件遗物带走：</span>
+            <button
+              type="button"
+              :disabled="store.isStreaming || store.isCombatActing || isEnded"
+              class="underline text-[#1a1c2c]/70 hover:text-[#ff004d] disabled:opacity-40"
+              @click="store.pickTreasureItem(null)"
+            >
+              放弃折换（+45金/+2粮）
+            </button>
+          </div>
+          <div class="space-y-1.5">
+            <button
+              v-for="tr in activeEvent.treasure_choices ?? []"
+              :key="tr.item_id"
+              type="button"
+              :disabled="store.isStreaming || store.isCombatActing || isEnded"
+              class="flex w-full items-center gap-2.5 border-2 border-[#1a1c2c] bg-white px-2.5 py-2 text-left text-xs shadow-[2px_2px_0_#1a1c2c] hover:bg-[#ffec27]/50 disabled:opacity-40"
+              @click="store.pickTreasureItem(tr.item_id)"
+            >
+              <PixelIcon v-if="tr.icon" :icon="tr.icon" :size="24" />
+              <div class="min-w-0 flex-1">
+                <div class="font-bold text-[#1a1c2c]">{{ tr.name }}</div>
+                <div class="text-[10.5px] font-bold text-[#ff004d]">
+                  {{ Object.keys(tr.modifiers || {}).length ? formatMods(tr.modifiers) : tr.description }}
+                </div>
+              </div>
+              <span class="shrink-0 text-[10.5px] font-bold text-[#1a1c2c]">拾取 →</span>
             </button>
           </div>
         </div>
@@ -421,7 +532,7 @@ function useHint(hint: string) {
               v-for="(hint, idx) in store.suggestions"
               :key="hint"
               type="button"
-              :disabled="store.isStreaming"
+              :disabled="store.isStreaming || store.isCombatActing"
               class="group flex w-full items-baseline gap-2 border-2 border-[#1a1c2c]/20 bg-white px-2.5 py-1.5 text-left text-xs text-[#1a1c2c] hover:border-[#1a1c2c] hover:bg-[#29adff] hover:text-white disabled:opacity-40"
               @click="useHint(hint)"
             >
@@ -438,13 +549,13 @@ function useHint(hint: string) {
           <input
             v-model="inputText"
             type="text"
-            :disabled="store.isStreaming"
+            :disabled="store.isStreaming || store.isCombatActing"
             placeholder="输入你的行动..."
             class="crpg-input flex-1 px-3 py-2 text-sm disabled:opacity-50"
           />
           <button
             type="submit"
-            :disabled="store.isStreaming || !inputText.trim()"
+            :disabled="store.isStreaming || store.isCombatActing || !inputText.trim()"
             class="crpg-btn-brass inline-flex shrink-0 items-center gap-1.5 px-4 py-2 text-xs disabled:opacity-40"
           >
             <Send class="h-3.5 w-3.5" />

@@ -57,6 +57,7 @@ export function formatEffectModifiers(mods: Record<string, number>): string {
 export function formatStateFieldLabel(field: string, moveLabel = '位置'): string {
   if (field === 'hp') return 'HP'
   if (field === 'mp') return 'MP'
+  if (field === 'gold') return '金币'
   if (field === 'supplies') return '补给'
   if (field === 'stress') return '压力'
   if (field === 'is_alive') return '状态'

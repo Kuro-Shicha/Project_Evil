@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { PackageOpen, RotateCw, Trash2, X } from 'lucide-vue-next'
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import PixelIcon from './PixelIcon.vue'
 import { useGameStore } from '../stores/gameStore'
 import {
@@ -28,9 +28,34 @@ const LOOT_ROWS = 5
 const CELL_SIZE = 48
 
 const pendingLoot = computed(() => store.snapshot?.player?.inventory?.pending_loot ?? [])
+// 战斗击杀瞬间稍微延迟战利品弹窗，让 DiceRollStage 播完掷骰反馈；终局结算时不弹战利品避免 z-50 冲突
+const lootDelayPending = ref(false)
+let lootDelayTimer: number | null = null
+
+watch(
+  () => pendingLoot.value.length,
+  (len, prevLen) => {
+    if (lootDelayTimer !== null) {
+      window.clearTimeout(lootDelayTimer)
+      lootDelayTimer = null
+    }
+    if (len > 0 && (prevLen ?? 0) === 0 && store.combatViewOpen) {
+      lootDelayPending.value = true
+      lootDelayTimer = window.setTimeout(() => {
+        lootDelayPending.value = false
+        lootDelayTimer = null
+      }, 950)
+    } else if (len === 0) {
+      lootDelayPending.value = false
+    }
+  },
+)
+
 const isOpen = computed(
   () =>
     store.activeView === 'play' &&
+    !store.isGameEnded &&
+    !lootDelayPending.value &&
     Boolean(store.snapshot?.player?.is_alive) &&
     pendingLoot.value.length > 0,
 )
@@ -166,6 +191,10 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('click', handleGlobalClick)
   window.removeEventListener('keydown', handleGlobalKeyDown)
+  if (lootDelayTimer !== null) {
+    window.clearTimeout(lootDelayTimer)
+    lootDelayTimer = null
+  }
 })
 
 interface AttrComparison {

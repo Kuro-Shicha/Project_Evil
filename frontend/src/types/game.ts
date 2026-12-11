@@ -1,6 +1,6 @@
-export type NodeType = 'town' | 'event' | 'combat'
+export type NodeType = 'town' | 'event' | 'combat' | 'shop' | 'treasure'
 
-export type EventType = 'combat' | 'encounter' | 'rest'
+export type EventType = 'combat' | 'encounter' | 'rest' | 'shop' | 'treasure'
 
 export type RiskLevel = 'safe' | 'normal' | 'elite' | 'boss'
 
@@ -21,6 +21,24 @@ export interface EventChoice {
   failure_preview: string
 }
 
+export interface EnemyIntent {
+  action_type: 'power_attack' | 'agile_strike' | 'spell_cast' | 'intimidate' | 'guard_recover'
+  label: string
+  attr_name: string
+  estimated_damage: number
+  summary: string
+}
+
+export interface ShopOffer {
+  offer_id: string
+  kind: 'item' | 'supply' | 'cleanse' | 'extra_dice'
+  label: string
+  description: string
+  price: number
+  purchased: boolean
+  item?: Item | null
+}
+
 export interface NodeEvent {
   event_id: string
   event_type: EventType
@@ -28,6 +46,8 @@ export interface NodeEvent {
   description: string
   resolved: boolean
   choices?: EventChoice[]
+  shop_offers?: ShopOffer[]
+  treasure_choices?: Item[]
   resolution_summary?: string | null
 }
 
@@ -79,6 +99,34 @@ export interface Item {
   icon?: number[][]
 }
 
+export type SkillSynergyRole = 'setup' | 'detonate' | 'echo' | 'sustain'
+
+export const SYNERGY_ROLE_META: Record<
+  SkillSynergyRole,
+  { label: string; hint: string; badgeClass: string }
+> = {
+  setup: {
+    label: '起手挂印',
+    hint: '施加减益印记，为引爆技能铺路',
+    badgeClass: 'bg-[#ffec27] text-[#1a1c2c]',
+  },
+  detonate: {
+    label: '引爆×1.5',
+    hint: '攻击带减益目标伤害×1.5、难度-8并返4MP',
+    badgeClass: 'bg-[#ff004d] text-white',
+  },
+  echo: {
+    label: '连携追击',
+    hint: '接在其他技能后耗蓝减半、伤害+35%、减其他技能冷却',
+    badgeClass: 'bg-[#29adff] text-[#1a1c2c]',
+  },
+  sustain: {
+    label: '共鸣续航',
+    hint: '连携或已有增益时额外+6MP并延长增益1回合',
+    badgeClass: 'bg-[#00e436] text-[#1a1c2c]',
+  },
+}
+
 export interface Skill {
   skill_id: string
   name: string
@@ -93,6 +141,9 @@ export interface Skill {
   status_name?: string | null
   status_modifier: Record<string, number>
   status_duration: number
+  synergy_role?: SkillSynergyRole
+  cooldown?: number
+  current_cooldown?: number
 }
 
 export interface NpcInfo {
@@ -129,6 +180,7 @@ export interface Entity {
   max_hp: number
   mp: number
   max_mp: number
+  gold?: number
   supplies?: number
   max_supplies?: number
   stress?: number
@@ -138,6 +190,10 @@ export interface Entity {
   status_effects: StatusEffect[]
   skills?: Skill[]
   pending_skills?: Skill[]
+  skill_reward_choices?: Skill[]
+  next_intent?: EnemyIntent | null
+  combat_item_used_this_turn?: boolean
+  last_skill_id?: string | null
   inventory?: InventoryGrid
 }
 
@@ -161,6 +217,8 @@ export interface MapNode {
   layer?: number
   is_boss_node?: boolean
   content_generated?: boolean
+  is_locked?: boolean
+  required_key?: string | null
 }
 
 export interface NeighborInfo {
@@ -173,6 +231,8 @@ export interface NeighborInfo {
   special_tag?: string | null
   visited?: boolean
   is_boss_node?: boolean
+  is_locked?: boolean
+  required_key?: string | null
 }
 
 export interface WorldState {
@@ -264,6 +324,8 @@ export interface NodeSummary {
   layer?: number
   is_boss_node?: boolean
   content_generated?: boolean
+  is_locked?: boolean
+  required_key?: string | null
 }
 
 export interface GameSnapshot {
@@ -409,9 +471,11 @@ export const ATTR_LABELS: Record<string, string> = {
 }
 
 export const EVENT_TYPE_META: Record<EventType, { label: string }> = {
-  rest: { label: '休整事件' },
-  encounter: { label: '遭遇事件' },
-  combat: { label: '战斗事件' },
+  rest: { label: '营火整备' },
+  encounter: { label: '不期而遇' },
+  combat: { label: '战斗遭遇' },
+  shop: { label: '诡意行商' },
+  treasure: { label: '遗物宝箱' },
 }
 
 export const OUTCOME_META: Record<CheckOutcome, { label: string }> = {

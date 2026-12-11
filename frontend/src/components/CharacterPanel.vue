@@ -42,7 +42,8 @@ const inCombat = computed(() => store.isCombatActive)
 const isGameEnded = computed(() => store.isGameEnded)
 
 function canCastSkill(skill: Skill): boolean {
-  if (!player.value || store.isStreaming || isGameEnded.value) return false
+  if (!player.value || store.isStreaming || store.isCombatActing || isGameEnded.value) return false
+  if (inCombat.value && (skill.current_cooldown ?? 0) > 0) return false
   if (player.value.mp < skill.mp_cost) return false
   if (skill.target_type === 'enemy' && !inCombat.value) return false
   return true
@@ -50,8 +51,12 @@ function canCastSkill(skill: Skill): boolean {
 
 function triggerSkill(skill: Skill) {
   if (!canCastSkill(skill)) return
-  if (inCombat.value) {
-    void store.sendCombatAction(`释放技能「${skill.name}」`)
+  if (inCombat.value || skill.target_type === 'self') {
+    const targetId =
+      skill.target_type === 'enemy'
+        ? (store.snapshot?.node_enemies ?? []).find((e) => e.is_alive)?.entity_id ?? null
+        : null
+    void store.performCombatSkill(skill.skill_id, targetId)
     return
   }
   void store.sendAction(`释放技能「${skill.name}」`)
