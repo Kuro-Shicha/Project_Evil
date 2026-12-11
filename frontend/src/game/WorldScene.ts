@@ -3,15 +3,13 @@ import type {
   GameSnapshot,
   NodeSummary,
   NodeType,
-  RollDetail,
+  RewardHint,
   StateChange,
 } from '../types/game'
 
 export interface TurnFxPayload {
   seq: number
-  rolls: RollDetail[]
   stateChanges: StateChange[]
-  ruleError?: string
 }
 
 interface LayoutNode extends NodeSummary {
@@ -19,29 +17,52 @@ interface LayoutNode extends NodeSummary {
   y: number
 }
 
-const NODE_PALETTE: Record<NodeType, { hex: number; css: string; glyph: string }> = {
-  town: { hex: 0x5aa882, css: '#98d8b7', glyph: '营' },
-  event: { hex: 0xc59f60, css: '#e7ca94', glyph: '奇' },
-  combat: { hex: 0xcf535d, css: '#f3a8ae', glyph: '战' },
+const NODE_PALETTE: Record<NodeType, { hex: number; css: string; glyph: string; label: string }> = {
+  town: { hex: 0x4e8f6d, css: '#98d8b7', glyph: '营', label: '城镇' },
+  event: { hex: 0xc8a05a, css: '#ebcd91', glyph: '奇', label: '事件' },
+  combat: { hex: 0xc2414b, css: '#f2a6ac', glyph: '战', label: '战斗' },
 }
+
+const REWARD_LABELS: Record<RewardHint, string> = {
+  none: '',
+  rest: '休整',
+  supply: '补给',
+  loot: '战利品',
+  rare_loot: '稀有',
+}
+
+const UI_FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "Consolas", monospace'
+const UI_FONT_SANS = '"PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
+
+const COL_SPACING = 176
+const ROW_SPACING = 88
+const PAD_X = 96
+const PAD_Y = 58
 
 export class WorldScene extends Phaser.Scene {
   private bgGraphics!: Phaser.GameObjects.Graphics
   private edgeGraphics!: Phaser.GameObjects.Graphics
   private mapLayer!: Phaser.GameObjects.Container
-  private enemyLayer!: Phaser.GameObjects.Container
   private fxLayer!: Phaser.GameObjects.Container
 
   private playerToken: Phaser.GameObjects.Container | null = null
-  private ambientEmitter: Phaser.GameObjects.Particles.ParticleEmitter | null = null
-  private currentGenre = ''
   private lastSnapshot: GameSnapshot | null = null
   private nodePositions = new Map<string, { x: number; y: number }>()
   private lastPlayerNodeId: string | null = null
 
   private logicalW = 800
-  private logicalH = 260
+  private logicalH = 320
+  private worldW = 800
+  private worldH = 320
   private dpr = 2
+
+  private isDragging = false
+  private dragMoved = false
+  private dragStartX = 0
+  private dragStartY = 0
+  private camStartX = 0
+  private camStartY = 0
+
   private onNodeClickCallback: ((nodeId: string, nodeName: string, visited: boolean) => void) | null = null
 
   constructor() {
@@ -59,137 +80,155 @@ export class WorldScene extends Phaser.Scene {
     if (!this.sys || !this.sys.isActive()) return
 
     this.cameras.main.setZoom(this.dpr)
-    this.cameras.main.centerOn(this.logicalW / 2, this.logicalH / 2)
-
     if (this.lastSnapshot) {
       this.renderSnapshot(this.lastSnapshot, true)
     } else {
-      this.drawBackground('暗黑奇幻')
+      this.drawBackground(this.logicalW, this.logicalH, 0)
+    }
+  }
+
+  public focusCurrentNode(immediate = false) {
+    if (!this.sys || !this.sys.isActive()) return
+    const curId = this.lastSnapshot?.current_node?.node_id
+    if (!curId || !this.nodePositions.has(curId)) return
+    const pos = this.nodePositions.get(curId)!
+    // 略微向右偏移，把前方 2~3 层待选路线完整留在视野内
+    const desiredCenterX = pos.x + Math.min(180, this.logicalW * 0.22)
+    const desiredCenterY = pos.y
+    const targetScrollX = this.clampScrollX(desiredCenterX - this.logicalW / 2)
+    const targetScrollY = this.clampScrollY(desiredCenterY - this.logicalH / 2)
+
+    if (immediate) {
+      this.cameras.main.setScroll(targetScrollX, targetScrollY)
+    } else {
+      this.tweens.add({
+        targets: this.cameras.main,
+        scrollX: targetScrollX,
+        scrollY: targetScrollY,
+        duration: 320,
+        ease: 'Cubic.easeOut',
+      })
     }
   }
 
   create() {
-    this.createParticleTexture()
-
-    this.bgGraphics = this.add.graphics()
-    this.edgeGraphics = this.add.graphics()
-    this.mapLayer = this.add.container(0, 0)
-    this.enemyLayer = this.add.container(0, 0)
-    this.fxLayer = this.add.container(0, 0)
+    this.bgGraphics = this.add.graphics().setDepth(0)
+    this.edgeGraphics = this.add.graphics().setDepth(2)
+    this.mapLayer = this.add.container(0, 0).setDepth(3)
+    this.fxLayer = this.add.container(0, 0).setDepth(10)
 
     this.cameras.main.setZoom(this.dpr)
-    this.cameras.main.centerOn(this.logicalW / 2, this.logicalH / 2)
+    this.bindCameraControls()
 
     if (this.lastSnapshot) {
       this.renderSnapshot(this.lastSnapshot, true)
     } else {
-      this.drawBackground('暗黑奇幻')
+      this.drawBackground(this.logicalW, this.logicalH, 0)
     }
+  }
+
+  private bindCameraControls() {
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      this.isDragging = true
+      this.dragMoved = false
+      this.dragStartX = pointer.x
+      this.dragStartY = pointer.y
+      this.camStartX = this.cameras.main.scrollX
+      this.camStartY = this.cameras.main.scrollY
+    })
+
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (!this.isDragging || !pointer.isDown) return
+      const dx = (pointer.x - this.dragStartX) / this.dpr
+      const dy = (pointer.y - this.dragStartY) / this.dpr
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+        this.dragMoved = true
+      }
+      if (this.dragMoved) {
+        this.cameras.main.scrollX = this.clampScrollX(this.camStartX - dx)
+        this.cameras.main.scrollY = this.clampScrollY(this.camStartY - dy)
+      }
+    })
+
+    this.input.on('pointerup', () => {
+      this.isDragging = false
+    })
+
+    this.input.on(
+      'wheel',
+      (_pointer: Phaser.Input.Pointer, _objs: unknown, deltaX: number, deltaY: number) => {
+        const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY
+        this.cameras.main.scrollX = this.clampScrollX(this.cameras.main.scrollX + delta * 0.65)
+      },
+    )
+  }
+
+  private clampScrollX(val: number): number {
+    const maxScroll = Math.max(0, this.worldW - this.logicalW)
+    return Math.max(0, Math.min(maxScroll, val))
+  }
+
+  private clampScrollY(val: number): number {
+    const maxScroll = Math.max(0, this.worldH - this.logicalH)
+    return Math.max(0, Math.min(maxScroll, val))
   }
 
   private get textRes(): number {
     return Math.max(2, Math.ceil(this.dpr * 1.5))
   }
 
-  private createParticleTexture() {
-    if (this.textures.exists('soft_orb')) return
-    const g = this.make.graphics({ x: 0, y: 0 })
-    g.fillStyle(0xffffff, 0.25)
-    g.fillCircle(8, 8, 8)
-    g.fillStyle(0xffffff, 0.7)
-    g.fillCircle(8, 8, 4.5)
-    g.fillStyle(0xffffff, 1)
-    g.fillCircle(8, 8, 2)
-    g.generateTexture('soft_orb', 16, 16)
-    g.destroy()
-  }
-
-  private drawBackground(genre: string) {
-    const w = this.logicalW
-    const h = this.logicalH
-    const isCyber = genre.includes('赛博')
-
+  private drawBackground(w: number, h: number, maxLayer: number) {
     this.bgGraphics.clear()
-    this.bgGraphics.fillGradientStyle(
-      isCyber ? 0x091019 : 0x0f0d0b,
-      isCyber ? 0x0e1624 : 0x15120f,
-      isCyber ? 0x080c13 : 0x0b0a08,
-      isCyber ? 0x140e20 : 0x140f0e,
-      1,
-    )
+    this.bgGraphics.fillStyle(0x0b0a09, 1)
     this.bgGraphics.fillRect(0, 0, w, h)
 
-    // 羊皮星图细微经纬刻度点
-    const dotColor = isCyber ? 0x58a6d8 : 0xc59f60
-    this.bgGraphics.fillStyle(dotColor, isCyber ? 0.13 : 0.09)
-    const step = 32
-    for (let x = 20; x < w; x += step) {
-      for (let y = 20; y < h; y += step) {
-        this.bgGraphics.fillCircle(x, y, 0.9)
+    // 每层 1px 淡竖线标尺，帮助玩家对比纵向路线
+    if (maxLayer > 0) {
+      this.bgGraphics.lineStyle(1, 0xe2ceae, 0.06)
+      for (let i = 0; i <= maxLayer; i += 1) {
+        const lx = PAD_X + i * COL_SPACING
+        this.bgGraphics.lineBetween(lx, 24, lx, h - 24)
       }
     }
+  }
 
-    if (this.currentGenre !== genre || !this.ambientEmitter) {
-      this.currentGenre = genre
-      this.ambientEmitter?.destroy()
-      if (isCyber) {
-        this.ambientEmitter = this.add.particles(0, 0, 'soft_orb', {
-          x: { min: 0, max: w },
-          y: -8,
-          lifespan: 2400,
-          speedY: { min: 80, max: 140 },
-          speedX: { min: -20, max: -8 },
-          scale: { start: 0.28, end: 0.06 },
-          alpha: { start: 0.4, end: 0 },
-          tint: [0x38bdf8, 0xa855f7],
-          frequency: 130,
-        })
-      } else {
-        this.ambientEmitter = this.add.particles(0, 0, 'soft_orb', {
-          x: { min: 0, max: w },
-          y: h + 8,
-          lifespan: 4200,
-          speedY: { min: -26, max: -12 },
-          speedX: { min: -10, max: 10 },
-          scale: { start: 0.32, end: 0.05 },
-          alpha: { start: 0.45, end: 0 },
-          tint: [0xd4af63, 0xe05268, 0xfef3c7],
-          frequency: 190,
-        })
-      }
-      this.ambientEmitter.setDepth(1)
-      this.edgeGraphics.setDepth(2)
-      this.mapLayer.setDepth(3)
-      this.enemyLayer.setDepth(4)
-      this.fxLayer.setDepth(10)
+  private buildSubTag(node: NodeSummary): string {
+    const parts: string[] = []
+    if (node.is_boss_node || node.risk_level === 'boss') {
+      parts.push('首领')
+    } else if (node.risk_level === 'elite' || node.special_tag === 'elite') {
+      parts.push('精英')
     }
+    const reward = node.reward_hint ? REWARD_LABELS[node.reward_hint] : ''
+    if (reward) parts.push(reward)
+    if (typeof node.supply_cost === 'number' && node.supply_cost > 0) {
+      parts.push(`-${node.supply_cost}粮`)
+    }
+    return parts.join(' · ')
   }
 
   public renderSnapshot(snapshot: GameSnapshot, immediate = false) {
     this.lastSnapshot = snapshot
     if (!this.sys || !this.sys.isActive()) return
 
-    const genre = snapshot.world_meta?.genre || '暗黑奇幻'
-    this.drawBackground(genre)
-
-    const w = this.logicalW
-    const h = this.logicalH
     const nodes = snapshot.all_nodes ?? []
     const curNode = snapshot.current_node
+    const curLayer = curNode?.layer ?? 0
     const canMove = snapshot.can_move ?? true
     const neighborIds = new Set((snapshot.neighbors ?? []).map((n) => n.node_id))
-    const enemies = snapshot.node_enemies ?? []
-    const hasEnemies = enemies.length > 0
 
-    const mapRightBound = hasEnemies ? Math.max(360, w - 220) : w - 68
-    const layoutNodes = this.computeLayout(nodes, 68, mapRightBound, 60, h - 48)
+    const { layoutNodes, worldW, worldH, maxLayer } = this.computeScrollableLayout(nodes)
+    this.worldW = worldW
+    this.worldH = worldH
+    this.cameras.main.setBounds(0, 0, worldW, worldH)
+    this.drawBackground(worldW, worldH, maxLayer)
 
     this.nodePositions.clear()
     for (const ln of layoutNodes) {
       this.nodePositions.set(ln.node_id, { x: ln.x, y: ln.y })
     }
 
-    // 1. 双层柔光连线
+    // 1. 路线连边（当前可达路线用黄铜高亮，已探索路径半亮，其余 1px 细线）
     this.edgeGraphics.clear()
     const drawn = new Set<string>()
     const layoutMap = new Map(layoutNodes.map((n) => [n.node_id, n]))
@@ -206,115 +245,134 @@ export class WorldScene extends Phaser.Scene {
           curNode &&
           ((a.node_id === curNode.node_id && neighborIds.has(b.node_id)) ||
             (b.node_id === curNode.node_id && neighborIds.has(a.node_id)))
+        const bothVisited = a.visited && b.visited
 
         if (isActiveEdge && canMove) {
-          this.edgeGraphics.lineStyle(5, 0xc59f60, 0.16)
-          this.edgeGraphics.lineBetween(a.x, a.y, b.x, b.y)
-          this.edgeGraphics.lineStyle(1.6, 0xe5c78e, 0.88)
-          this.edgeGraphics.lineBetween(a.x, a.y, b.x, b.y)
+          this.edgeGraphics.lineStyle(2.5, 0xc8a05a, 0.95)
+        } else if (bothVisited) {
+          this.edgeGraphics.lineStyle(1.5, 0xe2ceae, 0.35)
         } else {
-          this.edgeGraphics.lineStyle(1.1, 0x73685b, 0.34)
-          this.edgeGraphics.lineBetween(a.x, a.y, b.x, b.y)
+          this.edgeGraphics.lineStyle(1, 0xe2ceae, 0.14)
         }
+        this.edgeGraphics.lineBetween(a.x, a.y, b.x, b.y)
       }
     }
 
-    // 2. 超清精绘节点徽章 + 战争迷雾标签
+    // 2. 节点渲染（逐步揭示当前层 + 前方 2 层的类型、风险、奖励与补给消耗）
     this.mapLayer.removeAll(true)
+
+    // 顶部层级刻度（L1, L2...）
+    for (let i = 0; i <= maxLayer; i += 1) {
+      const lx = PAD_X + i * COL_SPACING
+      const layerLabel = this.add
+        .text(lx, 18, i === maxLayer ? '终局' : `L${i + 1}`, {
+          fontSize: '10px',
+          color: i === curLayer ? '#ebcd91' : '#635a4f',
+          fontFamily: UI_FONT_MONO,
+          resolution: this.textRes,
+        })
+        .setOrigin(0.5)
+      this.mapLayer.add(layerLabel)
+    }
+
     for (const node of layoutNodes) {
       const isCurrent = curNode?.node_id === node.node_id
       const isReachable = neighborIds.has(node.node_id) && canMove
-      const isFogged = !node.visited && !isCurrent
       const isBoss = Boolean(node.is_boss_node)
+      const isElite = node.risk_level === 'elite' || node.special_tag === 'elite'
+      const nodeLayer = node.layer ?? 0
+      const isScouted =
+        node.visited || isCurrent || isReachable || isBoss || nodeLayer <= curLayer + 2
+
       const palette = NODE_PALETTE[node.node_type] ?? NODE_PALETTE.event
-      const visibleAlpha = node.visited || isCurrent ? 1 : isReachable ? 0.9 : 0.34
+      const accentHex = isBoss || isElite ? 0xe35d67 : palette.hex
+      const accentCss = isBoss || isElite ? '#f2a6ac' : palette.css
+      const nodeAlpha = isCurrent || isReachable ? 1 : node.visited ? 0.85 : isScouted ? 0.78 : 0.32
 
       const container = this.add.container(node.x, node.y)
 
-      // 可达提示柔光环
+      // 可达节点外框（清晰引导下一步选择）
       if (isReachable) {
-        const glow = this.add.circle(0, 0, isBoss ? 25 : 22, 0xc59f60, 0.14)
-        glow.setStrokeStyle(1.2, 0xc59f60, 0.72)
-        container.add(glow)
+        const ring = this.add
+          .rectangle(0, 0, isBoss ? 44 : 38, isBoss ? 44 : 38, 0x0b0a09, 0)
+          .setStrokeStyle(1.5, 0xc8a05a, 0.95)
+        container.add(ring)
       }
 
-      // 节点造型：事件用旋转菱形，城镇/战斗/终局用双环圆徽章
-      const hitRadius = isBoss ? 19 : isCurrent ? 18 : 15
-      let hitTarget: Phaser.GameObjects.Shape
+      const size = isBoss ? 34 : isCurrent ? 32 : 28
+      const strokeColor = isCurrent ? 0xebcd91 : isScouted ? accentHex : 0x5c5247
+      const fillBg = isCurrent ? 0x241d12 : isElite || isBoss ? 0x1c1012 : 0x12110f
 
-      if (node.node_type === 'event' && !isBoss) {
-        const size = isCurrent ? 25 : 21
-        const diamond = this.add
-          .rectangle(0, 0, size, size, 0x171411, 1)
-          .setAngle(45)
-          .setStrokeStyle(isCurrent ? 2.4 : 1.6, palette.hex, visibleAlpha)
-        container.add(diamond)
-        hitTarget = diamond
-      } else {
-        const outer = this.add
-          .circle(0, 0, hitRadius, 0x171411, 1)
-          .setStrokeStyle(isCurrent || isBoss ? 2.5 : 1.6, palette.hex, visibleAlpha)
-        const inner = this.add
-          .circle(0, 0, hitRadius - 4, palette.hex, isCurrent ? 0.22 : isFogged ? 0.05 : 0.12)
-        container.add([outer, inner])
-        hitTarget = outer
-      }
+      const box = this.add
+        .rectangle(0, 0, size, size, fillBg, 1)
+        .setStrokeStyle(isCurrent || isBoss ? 2 : 1.5, strokeColor, nodeAlpha)
+      container.add(box)
 
-      // 战争迷雾：未访问节点显示 "?"（终局节点显示 "终"），访问后显示类型徽字
-      const glyphChar = isBoss ? '终' : isFogged ? '?' : palette.glyph
+      // 节点类型单字标识（逐步揭示：视野内直接显示 营/奇/战/精/终）
+      const glyphChar = isBoss ? '终' : !isScouted ? '?' : isElite ? '精' : palette.glyph
       const glyph = this.add
         .text(0, 0, glyphChar, {
-          fontSize: isCurrent || isBoss ? '12px' : '11px',
+          fontSize: '12px',
           fontStyle: 'bold',
-          color: isFogged && !isBoss ? '#bfb4a4' : palette.css,
-          fontFamily: '"Noto Serif SC", "PingFang SC", "Microsoft YaHei", serif',
+          color: isScouted ? accentCss : '#73695d',
+          fontFamily: UI_FONT_SANS,
           resolution: this.textRes,
         })
         .setOrigin(0.5)
-        .setAlpha(visibleAlpha)
+        .setAlpha(nodeAlpha)
       container.add(glyph)
 
-      // 节点名称铭牌（未探索远端迷雾显示 ???，相邻可达迷雾显示占位区号）
+      // 节点主标题
       const displayName =
-        node.visited || isCurrent
+        node.visited || isCurrent || isReachable
           ? node.node_name
           : isBoss
-            ? '终局区域'
-            : isReachable
-              ? node.node_name
-              : '???'
+            ? '终局首领'
+            : isScouted
+              ? isElite
+                ? '精英险地'
+                : palette.label
+              : '未探测'
 
-      const labelText = this.add
-        .text(0, 29, displayName, {
+      const nameText = this.add
+        .text(0, 24, displayName, {
           fontSize: '11px',
           fontStyle: isCurrent ? 'bold' : 'normal',
-          color: isCurrent
-            ? '#f3e5c8'
-            : isReachable
-              ? '#dfd6c7'
-              : node.visited
-                ? '#a89d8e'
-                : '#6e6559',
-          fontFamily: '"Noto Serif SC", "PingFang SC", "Microsoft YaHei", serif',
+          color: isCurrent ? '#ebcd91' : isReachable ? '#f2e7d3' : '#cfc5b4',
+          fontFamily: UI_FONT_SANS,
           resolution: this.textRes,
         })
         .setOrigin(0.5)
+        .setAlpha(nodeAlpha)
+      container.add(nameText)
 
-      const pillW = labelText.width + 14
-      const pillBg = this.add
-        .rectangle(0, 29, pillW, 18, 0x0d0b09, isCurrent ? 0.94 : isFogged && !isReachable ? 0.55 : 0.82)
-        .setStrokeStyle(1, isCurrent ? 0xc59f60 : 0xe0ceb1, isCurrent ? 0.6 : 0.12)
-      container.add([pillBg, labelText])
+      // 路线取舍副标签（风险 / 奖励倾向 / 补给消耗）
+      if (isScouted && !node.visited && !isCurrent) {
+        const subTag = this.buildSubTag(node)
+        if (subTag) {
+          const subText = this.add
+            .text(0, 38, subTag, {
+              fontSize: '9.5px',
+              color: isElite || isBoss ? '#e35d67' : '#8d8273',
+              fontFamily: UI_FONT_MONO,
+              resolution: this.textRes,
+            })
+            .setOrigin(0.5)
+            .setAlpha(isReachable ? 0.95 : 0.72)
+          container.add(subText)
+        }
+      }
 
       if (isReachable) {
-        hitTarget.setInteractive({ useHandCursor: true })
-        hitTarget.on('pointerover', () => {
-          this.tweens.add({ targets: container, scale: 1.12, duration: 110 })
+        box.setInteractive({ useHandCursor: true })
+        box.on('pointerover', () => {
+          box.setStrokeStyle(2, 0xebcd91, 1)
         })
-        hitTarget.on('pointerout', () => {
-          this.tweens.add({ targets: container, scale: 1.0, duration: 110 })
+        box.on('pointerout', () => {
+          box.setStrokeStyle(isBoss ? 2 : 1.5, strokeColor, nodeAlpha)
         })
-        hitTarget.on('pointerdown', () => {
+        box.on('pointerup', () => {
+          if (this.dragMoved) return
           this.onNodeClickCallback?.(node.node_id, node.node_name, node.visited)
         })
       }
@@ -322,7 +380,7 @@ export class WorldScene extends Phaser.Scene {
       this.mapLayer.add(container)
     }
 
-    // 3. 玩家棋子（鎏金呼吸光环）
+    // 3. 玩家位置标记
     if (curNode && this.nodePositions.has(curNode.node_id)) {
       const targetPos = this.nodePositions.get(curNode.node_id)!
       if (!this.playerToken) {
@@ -334,171 +392,58 @@ export class WorldScene extends Phaser.Scene {
           targets: this.playerToken,
           x: targetPos.x,
           y: targetPos.y,
-          duration: 380,
+          duration: 320,
           ease: 'Cubic.easeOut',
         })
       }
+      const moved = this.lastPlayerNodeId !== curNode.node_id
       this.lastPlayerNodeId = curNode.node_id
-    }
-
-    // 4. 战斗节点敌人状态卡片（右侧舞台）
-    this.enemyLayer.removeAll(true)
-    if (hasEnemies) {
-      const panelX = w - 108
-      const startY = Math.max(70, h / 2 - ((enemies.length - 1) * 76) / 2)
-
-      enemies.forEach((enemy, idx) => {
-        const ey = startY + idx * 82
-        const card = this.add.container(panelX, ey)
-        const hasEffects = enemy.is_alive && (enemy.status_effects?.length ?? 0) > 0
-        const cardH = hasEffects ? 72 : 58
-
-        const bg = this.add
-          .rectangle(0, 0, 188, cardH, enemy.is_alive ? 0x1d1213 : 0x13110f, 0.95)
-          .setStrokeStyle(1.1, enemy.is_alive ? 0xc2414b : 0x453e37, 0.78)
-        card.add(bg)
-
-        const topY = hasEffects ? -21 : -14
-        const barY = hasEffects ? -1 : 10
-
-        const nameTxt = this.add
-          .text(-82, topY, enemy.is_alive ? enemy.name : `${enemy.name} (阵亡)`, {
-            fontSize: '12px',
-            fontStyle: 'bold',
-            color: enemy.is_alive ? '#f4c7cb' : '#73695e',
-            fontFamily: '"Noto Serif SC", "PingFang SC", serif',
-            resolution: this.textRes,
-          })
-          .setOrigin(0, 0.5)
-        card.add(nameTxt)
-
-        const hpTxt = this.add
-          .text(82, topY, `${enemy.hp}/${enemy.max_hp}`, {
-            fontSize: '11px',
-            color: '#cfc5b4',
-            fontFamily: 'monospace',
-            resolution: this.textRes,
-          })
-          .setOrigin(1, 0.5)
-        card.add(hpTxt)
-
-        const barW = 164
-        const ratio = Math.max(0, Math.min(1, enemy.hp / Math.max(1, enemy.max_hp)))
-        const barBg = this.add.rectangle(0, barY, barW, 7, 0x0a0908)
-        const barFill = this.add
-          .rectangle(-barW / 2, barY, barW * ratio, 7, enemy.is_alive ? 0xc2414b : 0x453e37)
-          .setOrigin(0, 0.5)
-        card.add([barBg, barFill])
-
-        if (hasEffects) {
-          const effSummary = enemy.status_effects
-            .slice(0, 2)
-            .map((ef) => `${ef.name}${ef.duration > 0 ? `(${ef.duration}t)` : ''}`)
-            .join(' · ')
-          const effTxt = this.add
-            .text(-82, 20, effSummary, {
-              fontSize: '10px',
-              color: '#e5c78e',
-              fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif',
-              resolution: this.textRes,
-            })
-            .setOrigin(0, 0.5)
-          card.add(effTxt)
-        }
-
-        this.enemyLayer.add(card)
-      })
+      if (immediate || moved) {
+        this.focusCurrentNode(immediate)
+      }
     }
   }
 
   private createPlayerToken(x: number, y: number): Phaser.GameObjects.Container {
-    const token = this.add.container(x, y)
-    token.setDepth(6)
-
-    const pulse = this.add.circle(0, 0, 22, 0xd4af63, 0.14)
-    pulse.setStrokeStyle(1.5, 0xedd399, 0.85)
-    this.tweens.add({
-      targets: pulse,
-      scale: { from: 0.92, to: 1.3 },
-      alpha: { from: 0.8, to: 0.12 },
-      duration: 1500,
-      yoyo: true,
-      repeat: -1,
-      ease: 'Sine.easeInOut',
-    })
-
-    const pointer = this.add
-      .rectangle(0, -25, 7, 7, 0xedd399, 1)
-      .setAngle(45)
-    this.tweens.add({
-      targets: pointer,
-      y: -30,
-      duration: 750,
-      yoyo: true,
-      repeat: -1,
-      ease: 'Sine.easeInOut',
-    })
-
-    token.add([pulse, pointer])
+    const token = this.add.container(x, y).setDepth(6)
+    const marker = this.add.triangle(0, -24, 0, 7, -5, -2, 5, -2, 0xebcd91, 1)
+    token.add(marker)
     return token
   }
 
   public playTurnFx(fx: TurnFxPayload) {
     if (!this.sys || !this.sys.isActive()) return
-
-    const w = this.logicalW
-    const h = this.logicalH
     const playerPos =
       this.lastPlayerNodeId && this.nodePositions.has(this.lastPlayerNodeId)
         ? this.nodePositions.get(this.lastPlayerNodeId)!
-        : { x: w * 0.35, y: h * 0.5 }
-    const enemyPos = { x: w - 108, y: h * 0.45 }
-
-    for (const roll of fx.rolls) {
-      if (roll.outcome === 'critical_success') {
-        this.spawnBurst(playerPos.x, playerPos.y, 0xedd399)
-        this.spawnFloatingText(playerPos.x, playerPos.y - 34, '大成功', '#f7e7c0', '16px')
-      } else if (roll.outcome === 'critical_failure') {
-        this.cameras.main.shake(220, 0.005)
-        this.spawnFloatingText(playerPos.x, playerPos.y - 34, '大失败', '#fda4af', '16px')
-      }
-    }
+        : { x: this.logicalW * 0.5, y: this.logicalH * 0.5 }
 
     let offsetIdx = 0
     for (const ch of fx.stateChanges) {
-      if (ch.field === 'hp' && typeof ch.delta === 'number' && ch.delta !== 0) {
-        const isEnemy = ch.entity_id !== 'player_1'
-        const pos = isEnemy ? enemyPos : playerPos
-        const label = ch.delta < 0 ? `${ch.delta} HP` : `+${ch.delta} HP`
-        const color = ch.delta < 0 ? '#fda4af' : '#6ee7b7'
-        this.spawnFloatingText(pos.x, pos.y - 20 - offsetIdx * 20, label, color, '15px')
+      if (ch.entity_id !== 'player_1' || typeof ch.delta !== 'number' || ch.delta === 0) continue
+      if (ch.field === 'hp' || ch.field === 'supplies' || ch.field === 'stress') {
+        const unit = ch.field === 'hp' ? 'HP' : ch.field === 'supplies' ? '补给' : '压力'
+        const sign = ch.delta > 0 ? '+' : ''
+        const isBad = ch.field === 'stress' ? ch.delta > 0 : ch.delta < 0
+        const color = isBad ? '#e35d67' : '#98d8b7'
+        this.spawnFloatingText(
+          playerPos.x,
+          playerPos.y - 26 - offsetIdx * 18,
+          `${sign}${ch.delta} ${unit}`,
+          color,
+        )
         offsetIdx += 1
-
-        if (ch.delta < 0) {
-          this.cameras.main.shake(140, 0.003)
-          this.spawnBurst(pos.x, pos.y, 0xe05268)
-        } else {
-          this.spawnBurst(pos.x, pos.y, 0x34c78c)
-        }
       }
     }
   }
 
-  private spawnFloatingText(
-    x: number,
-    y: number,
-    text: string,
-    color: string,
-    fontSize: string,
-  ) {
+  private spawnFloatingText(x: number, y: number, text: string, color: string) {
     const txt = this.add
       .text(x, y, text, {
-        fontSize,
+        fontSize: '12px',
         fontStyle: 'bold',
         color,
-        stroke: '#090a0f',
-        strokeThickness: 4,
-        fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif',
+        fontFamily: UI_FONT_MONO,
         resolution: this.textRes,
       })
       .setOrigin(0.5)
@@ -506,91 +451,61 @@ export class WorldScene extends Phaser.Scene {
 
     this.tweens.add({
       targets: txt,
-      y: y - 44,
+      y: y - 32,
       alpha: 0,
-      duration: 1150,
+      duration: 950,
       ease: 'Cubic.easeOut',
       onComplete: () => txt.destroy(),
     })
   }
 
-  private spawnBurst(x: number, y: number, tint: number) {
-    const emitter = this.add.particles(x, y, 'soft_orb', {
-      speed: { min: 40, max: 120 },
-      angle: { min: 0, max: 360 },
-      scale: { start: 0.55, end: 0 },
-      alpha: { start: 0.9, end: 0 },
-      lifespan: 500,
-      tint,
-      emitting: false,
-    })
-    emitter.setDepth(12)
-    emitter.explode(14)
-    this.time.delayedCall(600, () => emitter.destroy())
-  }
-
-  private computeLayout(
-    nodes: NodeSummary[],
-    minX: number,
-    maxX: number,
-    minY: number,
-    maxY: number,
-  ): LayoutNode[] {
-    if (nodes.length === 0) return []
-    const hasExplicitLayers = nodes.some((n) => typeof n.layer === 'number' && n.layer > 0)
-    const layers = new Map<number, NodeSummary[]>()
-
-    if (hasExplicitLayers) {
-      // 优先使用分层骨架的固定 layer 列坐标，保证地图永不抖动
-      for (const n of nodes) {
-        const d = n.layer ?? 0
-        if (!layers.has(d)) layers.set(d, [])
-        layers.get(d)!.push(n)
-      }
-      for (const list of layers.values()) {
-        list.sort((a, b) => a.node_id.localeCompare(b.node_id))
-      }
-    } else {
-      const nodeMap = new Map(nodes.map((n) => [n.node_id, n]))
-      const rootId = nodes.find((n) => n.visited)?.node_id ?? nodes[0].node_id
-
-      const depth = new Map<string, number>([[rootId, 0]])
-      const queue = [rootId]
-      while (queue.length > 0) {
-        const cur = queue.shift()!
-        const d = depth.get(cur) ?? 0
-        for (const nb of nodeMap.get(cur)?.neighbor_nodes ?? []) {
-          if (nodeMap.has(nb) && !depth.has(nb)) {
-            depth.set(nb, d + 1)
-            queue.push(nb)
-          }
-        }
-      }
-      for (const n of nodes) {
-        if (!depth.has(n.node_id)) depth.set(n.node_id, 0)
-      }
-      for (const n of nodes) {
-        const d = depth.get(n.node_id) ?? 0
-        if (!layers.has(d)) layers.set(d, [])
-        layers.get(d)!.push(n)
-      }
+  private computeScrollableLayout(nodes: NodeSummary[]): {
+    layoutNodes: LayoutNode[]
+    worldW: number
+    worldH: number
+    maxLayer: number
+  } {
+    if (nodes.length === 0) {
+      return { layoutNodes: [], worldW: this.logicalW, worldH: this.logicalH, maxLayer: 0 }
     }
 
-    const maxLayer = Math.max(...layers.keys(), 1)
+    const layers = new Map<number, NodeSummary[]>()
+    for (const n of nodes) {
+      const d = n.layer ?? 0
+      if (!layers.has(d)) layers.set(d, [])
+      layers.get(d)!.push(n)
+    }
+    for (const list of layers.values()) {
+      list.sort((a, b) => a.node_id.localeCompare(b.node_id))
+    }
+
+    const maxLayer = Math.max(...layers.keys(), 0)
+    const maxNodesInLayer = Math.max(...Array.from(layers.values()).map((l) => l.length), 1)
+
+    const neededW = PAD_X * 2 + maxLayer * COL_SPACING
+    const neededH = PAD_Y * 2 + Math.max(0, maxNodesInLayer - 1) * ROW_SPACING + 24
+
+    const worldW = Math.max(this.logicalW, neededW)
+    const worldH = Math.max(this.logicalH, neededH)
+    const centerY = worldH / 2
+
     const result: LayoutNode[] = []
     for (const [layerIdx, list] of layers.entries()) {
       const x =
-        maxLayer === 0
-          ? (minX + maxX) / 2
-          : minX + (layerIdx / maxLayer) * (maxX - minX)
+        neededW <= this.logicalW && maxLayer > 0
+          ? PAD_X + (layerIdx / maxLayer) * (this.logicalW - PAD_X * 2)
+          : PAD_X + layerIdx * COL_SPACING
+
+      const span = Math.max(ROW_SPACING, Math.min(115, (worldH - PAD_Y * 2) / Math.max(1, list.length - 1)))
+      const totalH = (list.length - 1) * (list.length > 1 ? span : 0)
+      const startY = centerY - totalH / 2 - 8
+
       list.forEach((n, idx) => {
-        const y =
-          list.length === 1
-            ? (minY + maxY) / 2
-            : minY + (idx / (list.length - 1)) * (maxY - minY)
+        const y = list.length === 1 ? centerY - 8 : startY + idx * span
         result.push({ ...n, x, y })
       })
     }
-    return result
+
+    return { layoutNodes: result, worldW, worldH, maxLayer }
   }
 }

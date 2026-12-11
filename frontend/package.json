@@ -9,6 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource/fusion-pixel-12px-monospaced-sc": "^5.3.1",
+    "@fontsource/fusion-pixel-12px-proportional-sc": "^5.3.1",
     "lucide-vue-next": "^0.475.0",
     "phaser": "^4.2.1",
     "pinia": "^3.0.1",

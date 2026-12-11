@@ -2,190 +2,238 @@
 
 @layer base {
   :root {
-    --bg-void: #0a0908;
-    --bg-hud: #0d0c0a;
-    --bg-dock: #13110e;
-    --bg-tape: #151310;
-    --bg-inset: #090807;
-
-    --ink-primary: #eee6d8;
-    --ink-body: #e0d8c9;
-    --ink-muted: #988e7f;
-    --ink-dim: #635a4f;
-
-    --brass: #c8a05a;
-    --brass-bright: #ebcd91;
-    --brass-deep: #856634;
-
-    --crimson: #b8323c;
-    --crimson-bright: #e35d67;
-    --aether: #2f699e;
-    --aether-bright: #64a7e3;
-    --verdant: #3f8f6b;
-
-    --bevel-line: rgba(226, 206, 174, 0.12);
-    --bevel-brass: rgba(200, 160, 90, 0.34);
+    /* Pixel Art 8-bit 调色板 */
+    --px-indigo: #1a1c2c;
+    --px-paper: #ffffff;
+    --px-gray: #f4f4f4;
+    --px-red: #ff004d;
+    --px-green: #00e436;
+    --px-blue: #29adff;
+    --px-yellow: #ffec27;
   }
 
   html,
   body {
-    background-color: var(--bg-void);
-    color: var(--ink-body);
-    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", system-ui, sans-serif;
+    background-color: var(--px-gray);
+    color: var(--px-indigo);
+    font-family: "Fusion Pixel 12px Monospaced SC", "Courier New", ui-monospace, "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
   }
 
-  body {
-    background-image:
-      radial-gradient(ellipse 65% 45% at 22% 10%, rgba(200, 160, 90, 0.055), transparent 65%),
-      radial-gradient(ellipse 55% 45% at 85% 90%, rgba(135, 32, 42, 0.065), transparent 65%);
-    background-attachment: fixed;
+  /* 像素风硬性规则：全局零圆角、零过渡（状态机硬切） */
+  *,
+  *::before,
+  *::after {
+    border-radius: 0 !important;
+    transition: none !important;
+  }
+
+  ::selection {
+    background: var(--px-yellow);
+    color: var(--px-indigo);
   }
 }
 
+/* 展示字体：Press Start 2P 覆盖拉丁/数字，缝合像素字体覆盖中文 */
 .font-serif-rpg {
-  font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "Georgia", serif;
+  font-family: "Press Start 2P", "Fusion Pixel 12px Proportional SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+  letter-spacing: 0.05em;
 }
 
 .font-mono-rpg {
-  font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
+  font-family: "Fusion Pixel 12px Monospaced SC", "Courier New", ui-monospace, "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
 }
 
-/* RPG 客户端面板：硬朗金属斜切边框，去网页悬浮大卡片感 */
-.crpg-panel {
-  position: relative;
-  background: linear-gradient(180deg, #161411 0%, #110f0d 100%);
-  border: 1px solid var(--bevel-line);
-  box-shadow: inset 0 1px 0 rgba(238, 224, 198, 0.05);
-}
-
-.crpg-panel-ornate {
-  position: relative;
-  background: linear-gradient(180deg, #171512 0%, #100e0c 100%);
-  border: 1px solid rgba(200, 160, 90, 0.32);
-  box-shadow:
-    0 20px 50px -16px rgba(0, 0, 0, 0.92),
-    inset 0 1px 0 rgba(242, 224, 188, 0.08);
-}
-
-/* 凹陷式游戏槽位/输入框 */
+/* 嵌套内衬区：浅灰底 + 2px 边框（密集 HUD 的项目适配） */
 .crpg-inset {
-  background-color: var(--bg-inset);
-  border: 1px solid rgba(226, 206, 174, 0.11);
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
+  background-color: var(--px-gray);
+  border: 2px solid var(--px-indigo);
 }
 
+/* 像素输入框：focus 用 2px 蓝色内描边，外框尺寸不变 */
 .crpg-input {
-  background-color: #090807;
-  border: 1px solid rgba(226, 206, 174, 0.16);
-  color: var(--ink-primary);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  background-color: var(--px-paper);
+  border: 4px solid var(--px-indigo);
+  color: var(--px-indigo);
+  font-family: "Fusion Pixel 12px Monospaced SC", "Courier New", ui-monospace, Consolas, "Microsoft YaHei", monospace;
 }
 
 .crpg-input::placeholder {
-  color: var(--ink-dim);
+  color: rgba(26, 28, 44, 0.5);
 }
 
 .crpg-input:focus {
   outline: none;
-  border-color: rgba(200, 160, 90, 0.72);
-  background-color: #0e0c0a;
-  box-shadow: 0 0 0 1px rgba(200, 160, 90, 0.22);
+  box-shadow: inset 0 0 0 2px var(--px-blue);
 }
 
-/* 暗黑地牢 / 杀戮尖塔风格分段刻度血蓝条遮罩 */
+.crpg-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 数值条底轨 */
 .rpg-bar-track {
   position: relative;
-  background-color: #080706;
-  border: 1px solid rgba(226, 206, 174, 0.16);
-  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.85);
+  background-color: var(--px-gray);
+  border: 2px solid var(--px-indigo);
 }
 
-.rpg-bar-track::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image: repeating-linear-gradient(
-    90deg,
-    transparent 0,
-    transparent calc(10% - 1px),
-    rgba(0, 0, 0, 0.42) calc(10% - 1px),
-    rgba(0, 0, 0, 0.42) 10%
-  );
-}
-
-/* 锻造黄铜确认按钮 */
+/* 主按钮：Palette Swap 悬停硬切 + Pixel Perfect Drop 按下位移 */
 .crpg-btn-brass {
-  background: linear-gradient(180deg, #d7b26d 0%, #a98142 100%);
-  color: #140f09;
-  border: 1px solid #eccf95;
+  background-color: var(--px-red);
+  color: var(--px-paper);
+  border: 4px solid var(--px-indigo);
+  box-shadow: 4px 4px 0 var(--px-indigo);
   font-weight: 700;
-  letter-spacing: 0.04em;
-  box-shadow:
-    0 3px 12px -3px rgba(200, 160, 90, 0.45),
-    inset 0 1px 0 rgba(255, 248, 228, 0.5);
-  transition: all 0.14s ease;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
 }
 
 .crpg-btn-brass:hover:not(:disabled) {
-  background: linear-gradient(180deg, #e2c282 0%, #ba904e 100%);
-  box-shadow:
-    0 4px 16px -3px rgba(200, 160, 90, 0.6),
-    inset 0 1px 0 rgba(255, 248, 228, 0.65);
+  background-color: var(--px-blue);
+  box-shadow: 4px 4px 0 var(--px-red);
 }
 
 .crpg-btn-brass:active:not(:disabled) {
-  transform: translateY(0.5px);
+  transform: translate(4px, 4px);
+  box-shadow: none;
 }
 
-/* 次级冷铁按钮 */
+.crpg-btn-brass:focus-visible {
+  outline: none;
+  box-shadow: 4px 4px 0 var(--px-indigo), inset 0 0 0 2px var(--px-blue);
+}
+
+.crpg-btn-brass:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 次级按钮：白底靛蓝框，悬停切蓝底白字 */
 .crpg-btn-ghost {
-  background-color: rgba(238, 230, 216, 0.035);
-  border: 1px solid rgba(226, 206, 174, 0.16);
-  color: #d2c8b8;
-  transition: all 0.14s ease;
+  background-color: var(--px-paper);
+  color: var(--px-indigo);
+  border: 4px solid var(--px-indigo);
+  box-shadow: 4px 4px 0 var(--px-indigo);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
 }
 
 .crpg-btn-ghost:hover:not(:disabled) {
-  background-color: rgba(200, 160, 90, 0.12);
-  border-color: rgba(200, 160, 90, 0.52);
-  color: #f4e7cd;
+  background-color: var(--px-blue);
+  color: var(--px-paper);
+  box-shadow: 4px 4px 0 var(--px-red);
 }
 
-.crpg-kicker {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--ink-muted);
+.crpg-btn-ghost:active:not(:disabled) {
+  transform: translate(4px, 4px);
+  box-shadow: none;
 }
 
-/* 滚动条 */
-::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.25);
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(200, 160, 90, 0.25);
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(200, 160, 90, 0.55);
+.crpg-btn-ghost:focus-visible {
+  outline: none;
+  box-shadow: 4px 4px 0 var(--px-indigo), inset 0 0 0 2px var(--px-blue);
 }
 
-@keyframes dice-pop {
-  0% {
-    transform: translateY(3px);
-    opacity: 0;
-  }
+.crpg-btn-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 深色区块（导航/舞台）上的次级按钮：阴影换红色才可见 */
+.crpg-btn-ghost-on-dark {
+  box-shadow: 4px 4px 0 var(--px-red);
+}
+
+.crpg-btn-ghost-on-dark:hover:not(:disabled) {
+  box-shadow: 4px 4px 0 var(--px-yellow);
+}
+
+.crpg-btn-ghost-on-dark:active:not(:disabled) {
+  box-shadow: none;
+}
+
+/* 像素闪烁（step-end 硬切，替代 pulse/spin 加载指示） */
+@keyframes pixel-blink {
+  0%,
   100% {
-    transform: translateY(0);
     opacity: 1;
   }
+  50% {
+    opacity: 0;
+  }
 }
 
-.animate-dice-pop {
-  animation: dice-pop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+.pixel-blink {
+  animation: pixel-blink 1s step-end infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pixel-blink {
+    animation: none;
+  }
+}
+
+/* 像素滑杆：方形拇指（原生 accent-color 拇指是圆形，违反零圆角） */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 16px;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  background: rgba(26, 28, 44, 0.2);
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -6px;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--px-indigo);
+  background: var(--px-red);
+}
+input[type="range"][class*="accent-[#00e436]"]::-webkit-slider-thumb {
+  background: var(--px-green);
+}
+input[type="range"][class*="accent-[#ffec27]"]::-webkit-slider-thumb {
+  background: var(--px-yellow);
+}
+input[type="range"]::-moz-range-track {
+  height: 4px;
+  background: rgba(26, 28, 44, 0.2);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--px-indigo);
+  border-radius: 0;
+  background: var(--px-red);
+}
+input[type="range"][class*="accent-[#00e436]"]::-moz-range-thumb {
+  background: var(--px-green);
+}
+input[type="range"][class*="accent-[#ffec27]"]::-moz-range-thumb {
+  background: var(--px-yellow);
+}
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--px-blue);
+  outline-offset: 2px;
+}
+
+/* 方形滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: var(--px-gray);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--px-indigo);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--px-red);
 }

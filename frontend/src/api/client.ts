@@ -1,67 +1,64 @@
 import type {
   AgentTrace,
   CharacterProfile,
+  CombatActionResponse,
   FeedItem,
   GameSnapshot,
   LLMConfigItem,
   MapGenConfig,
-  RagHit,
   TurnResultPayload,
   WorldTemplateDetail,
   WorldTemplateSummary,
 } from '../types/game'
 
-export interface StreamActionCallbacks {
+interface StreamActionCallbacks {
   onTurnResult: (payload: TurnResultPayload) => void
   onNarrativeDelta: (delta: string) => void
   onAgentTrace?: (trace: AgentTrace) => void
+  onCombatLog?: (entry: FeedItem) => void
   onSnapshot: (snapshot: GameSnapshot) => void
-  onSuggestions?: (suggestions: string[]) => void
   onDone: (info: { status: string; version: number }) => void
   onError: (message: string) => void
 }
 
-async function parseJsonOrThrow(resp: Response, fallbackMsg: string) {
+async function requestJson<T>(
+  url: string,
+  fallbackMsg: string,
+  options?: { method?: string; body?: unknown },
+): Promise<T> {
+  const init: RequestInit = {}
+  if (options?.method) init.method = options.method
+  if (options?.body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' }
+    init.body = JSON.stringify(options.body)
+  }
+  const resp = await fetch(url, init)
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}))
     throw new Error(err.detail || `${fallbackMsg} (${resp.status})`)
   }
-  return resp.json()
+  return resp.json() as Promise<T>
 }
 
 // ==================== 对局快照与开局 ====================
 
-export async function fetchSnapshot(): Promise<GameSnapshot> {
-  const resp = await fetch('/api/game/snapshot')
-  return parseJsonOrThrow(resp, '获取世界快照失败')
+export function fetchSnapshot(): Promise<GameSnapshot> {
+  return requestJson<GameSnapshot>('/api/game/snapshot', '获取世界快照失败')
 }
 
 export async function fetchHistory(limit = 200): Promise<FeedItem[]> {
-  const resp = await fetch(`/api/game/history?limit=${limit}`)
-  const data = await parseJsonOrThrow(resp, '获取历史剧情失败')
+  const data = await requestJson<{ history?: FeedItem[] }>(
+    `/api/game/history?limit=${limit}`,
+    '获取历史剧情失败',
+  )
   return data.history ?? []
 }
 
-export async function fetchAgentTraces(limit = 30): Promise<AgentTrace[]> {
-  const resp = await fetch(`/api/game/traces?limit=${limit}`)
-  const data = await parseJsonOrThrow(resp, '获取 Agent 追踪记录失败')
-  return data.traces ?? []
+export function resetGame(): Promise<{ status: string; snapshot: GameSnapshot }> {
+  return requestJson('/api/game/reset', '重置游戏失败', { method: 'POST' })
 }
 
-export async function searchRagKnowledge(query: string, topK = 4): Promise<RagHit[]> {
-  const resp = await fetch(
-    `/api/game/rag/search?q=${encodeURIComponent(query)}&top_k=${topK}`,
-  )
-  const data = await parseJsonOrThrow(resp, 'RAG 检索失败')
-  return data.hits ?? []
-}
-
-export async function resetGame(): Promise<{ status: string; snapshot: GameSnapshot }> {
-  const resp = await fetch('/api/game/reset', { method: 'POST' })
-  return parseJsonOrThrow(resp, '重置游戏失败')
-}
-
-export async function startNewGame(payload: {
+export function startNewGame(payload: {
   world_id: string
   character_id?: string
   player_name?: string
@@ -69,12 +66,7 @@ export async function startNewGame(payload: {
   use_random_map?: boolean
   map_config?: MapGenConfig
 }): Promise<{ status: string; snapshot: GameSnapshot }> {
-  const resp = await fetch('/api/game/new', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  return parseJsonOrThrow(resp, '创建新局失败')
+  return requestJson('/api/game/new', '创建新局失败', { method: 'POST', body: payload })
 }
 
 // ==================== 人物卡 CRUD ====================
@@ -89,20 +81,20 @@ export interface CharacterPreviewStats {
   max_mp: number
 }
 
-export async function previewCharacterStats(
+export function previewCharacterStats(
   allocation: Record<string, number>,
 ): Promise<CharacterPreviewStats> {
-  const resp = await fetch('/api/game/characters/preview', {
+  return requestJson('/api/game/characters/preview', '获取人物卡预览数值失败', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ allocation }),
+    body: { allocation },
   })
-  return parseJsonOrThrow(resp, '获取人物卡预览数值失败')
 }
 
 export async function fetchCharacters(): Promise<CharacterProfile[]> {
-  const resp = await fetch('/api/game/characters')
-  const data = await parseJsonOrThrow(resp, '获取人物卡失败')
+  const data = await requestJson<{ characters?: CharacterProfile[] }>(
+    '/api/game/characters',
+    '获取人物卡失败',
+  )
   return data.characters ?? []
 }
 
@@ -111,12 +103,11 @@ export async function createCharacter(payload: {
   bio: string
   allocation: Record<string, number>
 }): Promise<CharacterProfile> {
-  const resp = await fetch('/api/game/characters', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '创建人物卡失败')
+  const data = await requestJson<{ character: CharacterProfile }>(
+    '/api/game/characters',
+    '创建人物卡失败',
+    { method: 'POST', body: payload },
+  )
   return data.character
 }
 
@@ -124,75 +115,76 @@ export async function updateCharacter(
   profileId: string,
   payload: { name: string; bio: string; allocation: Record<string, number> },
 ): Promise<CharacterProfile> {
-  const resp = await fetch(`/api/game/characters/${encodeURIComponent(profileId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '更新人物卡失败')
+  const data = await requestJson<{ character: CharacterProfile }>(
+    `/api/game/characters/${encodeURIComponent(profileId)}`,
+    '更新人物卡失败',
+    { method: 'PUT', body: payload },
+  )
   return data.character
 }
 
 export async function deleteCharacter(profileId: string): Promise<void> {
-  const resp = await fetch(`/api/game/characters/${encodeURIComponent(profileId)}`, {
-    method: 'DELETE',
-  })
-  await parseJsonOrThrow(resp, '删除人物卡失败')
+  await requestJson(
+    `/api/game/characters/${encodeURIComponent(profileId)}`,
+    '删除人物卡失败',
+    { method: 'DELETE' },
+  )
 }
 
 // ==================== 世界观剧本 CRUD ====================
 
 export async function fetchWorlds(): Promise<WorldTemplateSummary[]> {
-  const resp = await fetch('/api/game/worlds')
-  const data = await parseJsonOrThrow(resp, '获取世界观剧本列表失败')
+  const data = await requestJson<{ worlds?: WorldTemplateSummary[] }>(
+    '/api/game/worlds',
+    '获取世界观剧本列表失败',
+  )
   return data.worlds ?? []
 }
 
 export async function fetchWorldDetail(worldId: string): Promise<WorldTemplateDetail> {
-  const resp = await fetch(`/api/game/worlds/${encodeURIComponent(worldId)}`)
-  const data = await parseJsonOrThrow(resp, '获取剧本详情失败')
+  const data = await requestJson<{ world: WorldTemplateDetail }>(
+    `/api/game/worlds/${encodeURIComponent(worldId)}`,
+    '获取剧本详情失败',
+  )
   return data.world
 }
 
-export async function uploadWorldTemplate(
+export function uploadWorldTemplate(
   rawTemplate: Record<string, unknown>,
 ): Promise<{ status: string; world: WorldTemplateSummary }> {
-  const resp = await fetch('/api/game/worlds/upload', {
+  return requestJson('/api/game/worlds/upload', '保存剧本失败', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(rawTemplate),
+    body: rawTemplate,
   })
-  return parseJsonOrThrow(resp, '保存剧本失败')
 }
 
 export async function updateWorldTemplate(
   worldId: string,
   rawTemplate: Record<string, unknown>,
 ): Promise<WorldTemplateDetail> {
-  const resp = await fetch(`/api/game/worlds/${encodeURIComponent(worldId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(rawTemplate),
-  })
-  const data = await parseJsonOrThrow(resp, '更新剧本失败')
+  const data = await requestJson<{ world: WorldTemplateDetail }>(
+    `/api/game/worlds/${encodeURIComponent(worldId)}`,
+    '更新剧本失败',
+    { method: 'PUT', body: rawTemplate },
+  )
   return data.world
 }
 
 export async function deleteWorldTemplate(worldId: string): Promise<void> {
-  const resp = await fetch(`/api/game/worlds/${encodeURIComponent(worldId)}`, {
-    method: 'DELETE',
-  })
-  await parseJsonOrThrow(resp, '删除剧本失败')
+  await requestJson(
+    `/api/game/worlds/${encodeURIComponent(worldId)}`,
+    '删除剧本失败',
+    { method: 'DELETE' },
+  )
 }
 
 // ==================== LLM 配置 CRUD & 切换 ====================
 
-export async function fetchLLMConfigs(): Promise<{
+export function fetchLLMConfigs(): Promise<{
   configs: LLMConfigItem[]
   active_config: LLMConfigItem | null
 }> {
-  const resp = await fetch('/api/llm/configs')
-  return parseJsonOrThrow(resp, '获取 LLM 配置失败')
+  return requestJson('/api/llm/configs', '获取 LLM 配置失败')
 }
 
 export async function createLLMConfig(payload: {
@@ -203,12 +195,11 @@ export async function createLLMConfig(payload: {
   temperature: number
   is_active?: boolean
 }): Promise<LLMConfigItem> {
-  const resp = await fetch('/api/llm/configs', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '新增 LLM 配置失败')
+  const data = await requestJson<{ config: LLMConfigItem }>(
+    '/api/llm/configs',
+    '新增 LLM 配置失败',
+    { method: 'POST', body: payload },
+  )
   return data.config
 }
 
@@ -222,75 +213,68 @@ export async function updateLLMConfig(
     temperature: number
   },
 ): Promise<LLMConfigItem> {
-  const resp = await fetch(`/api/llm/configs/${encodeURIComponent(configId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '更新 LLM 配置失败')
+  const data = await requestJson<{ config: LLMConfigItem }>(
+    `/api/llm/configs/${encodeURIComponent(configId)}`,
+    '更新 LLM 配置失败',
+    { method: 'PUT', body: payload },
+  )
   return data.config
 }
 
 export async function activateLLMConfig(configId: string): Promise<LLMConfigItem> {
-  const resp = await fetch(`/api/llm/configs/${encodeURIComponent(configId)}/activate`, {
-    method: 'POST',
-  })
-  const data = await parseJsonOrThrow(resp, '切换 LLM 失败')
+  const data = await requestJson<{ config: LLMConfigItem }>(
+    `/api/llm/configs/${encodeURIComponent(configId)}/activate`,
+    '切换 LLM 失败',
+    { method: 'POST' },
+  )
   return data.config
 }
 
 export async function deleteLLMConfig(configId: string): Promise<void> {
-  const resp = await fetch(`/api/llm/configs/${encodeURIComponent(configId)}`, {
-    method: 'DELETE',
-  })
-  await parseJsonOrThrow(resp, '删除 LLM 配置失败')
+  await requestJson(
+    `/api/llm/configs/${encodeURIComponent(configId)}`,
+    '删除 LLM 配置失败',
+    { method: 'DELETE' },
+  )
 }
 
-export async function fetchNarratorPrompt(): Promise<{
+export interface NarratorPromptPayload {
   prompt: string
   default_prompt: string
   is_custom: boolean
-}> {
-  const resp = await fetch('/api/llm/narrator-prompt')
-  return parseJsonOrThrow(resp, '获取叙事提示词失败')
 }
 
-export async function saveNarratorPrompt(prompt: string): Promise<{
-  prompt: string
-  default_prompt: string
-  is_custom: boolean
-}> {
-  const resp = await fetch('/api/llm/narrator-prompt', {
+export function fetchNarratorPrompt(): Promise<NarratorPromptPayload> {
+  return requestJson('/api/llm/narrator-prompt', '获取叙事提示词失败')
+}
+
+export function saveNarratorPrompt(prompt: string): Promise<NarratorPromptPayload> {
+  return requestJson('/api/llm/narrator-prompt', '保存叙事提示词失败', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt }),
+    body: { prompt },
   })
-  return parseJsonOrThrow(resp, '保存叙事提示词失败')
 }
 
-export async function resetNarratorPrompt(): Promise<{
-  prompt: string
-  default_prompt: string
-  is_custom: boolean
-}> {
-  const resp = await fetch('/api/llm/narrator-prompt/reset', { method: 'POST' })
-  return parseJsonOrThrow(resp, '恢复默认提示词失败')
+export function resetNarratorPrompt(): Promise<NarratorPromptPayload> {
+  return requestJson('/api/llm/narrator-prompt/reset', '恢复默认提示词失败', {
+    method: 'POST',
+  })
 }
 
-// ==================== 塔科夫式物品栏 & 战利品 ====================
+// ==================== 塔科夫式物品栏、战利品、战斗与事件 ====================
 
 export async function placeLootItem(payload: {
   item_id: string
   x: number
   y: number
   rotated: boolean
+  rotation?: number
 }): Promise<GameSnapshot> {
-  const resp = await fetch('/api/game/inventory/loot/place', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '放入物品栏失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    '/api/game/inventory/loot/place',
+    '放入物品栏失败',
+    { method: 'POST', body: payload },
+  )
   return data.snapshot
 }
 
@@ -299,35 +283,109 @@ export async function moveInventoryItem(payload: {
   x: number
   y: number
   rotated: boolean
+  rotation?: number
 }): Promise<GameSnapshot> {
-  const resp = await fetch('/api/game/inventory/move', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '移动物品失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    '/api/game/inventory/move',
+    '移动物品失败',
+    { method: 'POST', body: payload },
+  )
+  return data.snapshot
+}
+
+export async function sortInventory(): Promise<GameSnapshot> {
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    '/api/game/inventory/sort',
+    '整理物品栏失败',
+    { method: 'POST' },
+  )
   return data.snapshot
 }
 
 export async function deleteInventoryItem(itemId: string): Promise<GameSnapshot> {
-  const resp = await fetch(`/api/game/inventory/items/${encodeURIComponent(itemId)}`, {
-    method: 'DELETE',
-  })
-  const data = await parseJsonOrThrow(resp, '删除物品失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    `/api/game/inventory/items/${encodeURIComponent(itemId)}`,
+    '删除物品失败',
+    { method: 'DELETE' },
+  )
   return data.snapshot
 }
 
-export async function discardLootItem(itemId: string): Promise<GameSnapshot> {
-  const resp = await fetch(`/api/game/inventory/loot/${encodeURIComponent(itemId)}`, {
-    method: 'DELETE',
+export function combatUseItem(itemId: string): Promise<CombatActionResponse> {
+  return requestJson('/api/game/inventory/use', '使用道具失败', {
+    method: 'POST',
+    body: { item_id: itemId },
   })
-  const data = await parseJsonOrThrow(resp, '丢弃战利品失败')
+}
+
+export async function useInventoryItem(itemId: string): Promise<GameSnapshot> {
+  const data = await combatUseItem(itemId)
+  return data.snapshot
+}
+
+export function combatAttack(payload: {
+  target_id: string
+  attr_name: 'strength' | 'dexterity' | 'intelligence'
+}): Promise<CombatActionResponse> {
+  return requestJson('/api/game/combat/attack', '发动攻击失败', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function combatCastSkill(payload: {
+  skill_id: string
+  target_id?: string | null
+}): Promise<CombatActionResponse> {
+  return requestJson('/api/game/skill', '释放技能失败', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function submitEventChoice(choiceId: string): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  event_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/event/choice', '执行事件方案失败', {
+    method: 'POST',
+    body: { choice_id: choiceId },
+  })
+}
+
+export function submitTownAction(
+  actionType: 'camp_rest' | 'resupply' | 'calm_mind' | 'leave_town',
+): Promise<{
+  result: Record<string, unknown>
+  rolls: CombatActionResponse['rolls']
+  state_changes: CombatActionResponse['state_changes']
+  town_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/town/action', '执行城镇整备失败', {
+    method: 'POST',
+    body: { action_type: actionType },
+  })
+}
+
+export async function discardLootItem(itemId: string): Promise<GameSnapshot> {
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    `/api/game/inventory/loot/${encodeURIComponent(itemId)}`,
+    '丢弃战利品失败',
+    { method: 'DELETE' },
+  )
   return data.snapshot
 }
 
 export async function clearPendingLoot(): Promise<GameSnapshot> {
-  const resp = await fetch('/api/game/inventory/loot/clear', { method: 'POST' })
-  const data = await parseJsonOrThrow(resp, '放弃战利品失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    '/api/game/inventory/loot/clear',
+    '放弃战利品失败',
+    { method: 'POST' },
+  )
   return data.snapshot
 }
 
@@ -335,30 +393,29 @@ export async function learnPendingSkill(payload: {
   skill_id: string
   replace_skill_id?: string | null
 }): Promise<GameSnapshot> {
-  const resp = await fetch('/api/game/skills/learn', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  const data = await parseJsonOrThrow(resp, '习得技能失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    '/api/game/skills/learn',
+    '习得技能失败',
+    { method: 'POST', body: payload },
+  )
   return data.snapshot
 }
 
 export async function discardPendingSkill(skillId: string): Promise<GameSnapshot> {
-  const resp = await fetch(`/api/game/skills/pending/${encodeURIComponent(skillId)}`, {
-    method: 'DELETE',
-  })
-  const data = await parseJsonOrThrow(resp, '放弃技能失败')
+  const data = await requestJson<{ snapshot: GameSnapshot }>(
+    `/api/game/skills/pending/${encodeURIComponent(skillId)}`,
+    '放弃技能失败',
+    { method: 'DELETE' },
+  )
   return data.snapshot
 }
 
 export async function fetchSuggestions(recentNarrative = ''): Promise<string[]> {
-  const resp = await fetch('/api/chat/suggestions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ recent_narrative: recentNarrative }),
-  })
-  const data = await parseJsonOrThrow(resp, '获取行动灵感失败')
+  const data = await requestJson<{ suggestions?: string[] }>(
+    '/api/chat/suggestions',
+    '获取行动灵感失败',
+    { method: 'POST', body: { recent_narrative: recentNarrative } },
+  )
   return data.suggestions ?? []
 }
 
@@ -367,6 +424,7 @@ export async function fetchSuggestions(recentNarrative = ''): Promise<string[]> 
 export async function streamAction(
   userInput: string,
   callbacks: StreamActionCallbacks,
+  options?: { compactLog?: boolean },
 ): Promise<void> {
   const resp = await fetch('/api/chat/action', {
     method: 'POST',
@@ -374,7 +432,10 @@ export async function streamAction(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ user_input: userInput }),
+    body: JSON.stringify({
+      user_input: userInput,
+      compact_log: Boolean(options?.compactLog),
+    }),
   })
 
   if (!resp.ok || !resp.body) {
@@ -409,10 +470,10 @@ export async function streamAction(
         callbacks.onNarrativeDelta(parsed.delta ?? '')
       } else if (eventName === 'agent_trace') {
         callbacks.onAgentTrace?.(parsed as AgentTrace)
+      } else if (eventName === 'combat_log') {
+        callbacks.onCombatLog?.(parsed as FeedItem)
       } else if (eventName === 'snapshot') {
         callbacks.onSnapshot(parsed as GameSnapshot)
-      } else if (eventName === 'suggestions') {
-        callbacks.onSuggestions?.(parsed.suggestions ?? [])
       } else if (eventName === 'done') {
         callbacks.onDone(parsed)
       } else if (eventName === 'error') {
