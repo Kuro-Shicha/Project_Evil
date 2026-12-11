@@ -1,11 +1,17 @@
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 import uuid
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.agent.graph import service, store
-from app.core.models import Attributes, MapGenConfig, calculate_derived_vitals
+from app.core.diff import diff_snapshots, extract_rolls
+from app.core.models import (
+    Attributes,
+    BASE_ATTR_VALUE,
+    MapGenConfig,
+    TOTAL_ALLOCATION_POINTS,
+)
 from app.core.rag import retrieve_game_context
 from app.core.world_loader import (
     delete_world_template,
@@ -15,6 +21,20 @@ from app.core.world_loader import (
     validate_world_id,
 )
 from app.database.store import ConcurrencyError
+from app.runtime import build_character_profile_dict, service, store
+from app.services.combat_log import build_minimal_combat_log, is_snapshot_in_combat
+
+_T = TypeVar("_T")
+
+
+def _run_service(fn: Callable[[], _T]) -> _T:
+    """统一将领域校验异常与乐观锁冲突转换为标准 HTTP 状态码"""
+    try:
+        return fn()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ConcurrencyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 router = APIRouter(prefix="/api/game", tags=["game"])
@@ -46,34 +66,6 @@ class NewGameRequest(BaseModel):
 
 class CharacterPreviewRequest(BaseModel):
     allocation: dict[str, int] = Field(default_factory=dict, description="6项属性分配点数")
-
-
-def _build_profile_dict(
-    profile_id: str,
-    req: CharacterProfilePayload,
-    existing_starter_skill: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    attrs = Attributes.from_player_allocation(**req.allocation)
-    max_hp, max_mp = calculate_derived_vitals(attrs)
-    attr_dict = attrs.model_dump()
-    top_attr = max(attr_dict, key=lambda k: attr_dict[k])
-    starter_skill = existing_starter_skill
-    if starter_skill is None:
-        skill_obj = service._safe_generate_skill(
-            context=f"角色「{req.name.strip()}」的初始招牌技能。人物简介：{req.bio.strip() or '无'}",
-            preferred_attr=top_attr,
-        )
-        starter_skill = skill_obj.model_dump(mode="json")
-    return {
-        "profile_id": profile_id,
-        "name": req.name.strip(),
-        "bio": req.bio.strip(),
-        "allocation": {k: int(req.allocation.get(k, 0)) for k in Attributes.model_fields},
-        "attributes": attr_dict,
-        "max_hp": max_hp,
-        "max_mp": max_mp,
-        "starter_skill": starter_skill,
-    }
 
 
 # ==================== 游戏对局快照与开局 ====================
@@ -124,8 +116,10 @@ def reset_game():
     player_name = cur_player.name if cur_player else "无名旅者"
     allocation = None
     if cur_player is not None:
-        raw_alloc = {k: max(0, v - 30) for k, v in cur_player.attributes.model_dump().items()}
-        if sum(raw_alloc.values()) == 60:
+        raw_alloc = {
+            k: max(0, v - BASE_ATTR_VALUE) for k, v in cur_player.attributes.model_dump().items()
+        }
+        if sum(raw_alloc.values()) == TOTAL_ALLOCATION_POINTS:
             allocation = raw_alloc
     starter_skill = cur_player.skills[0] if (cur_player and cur_player.skills) else None
     cur_map_config = (cur_world.get("meta") or {}).get("map_config")
@@ -190,12 +184,14 @@ def list_characters():
 
 @router.post("/characters")
 def create_character(req: CharacterProfilePayload):
-    try:
+    def _create():
         profile_id = f"char_{uuid.uuid4().hex[:8]}"
-        profile = _build_profile_dict(profile_id, req)
+        profile = build_character_profile_dict(
+            profile_id, name=req.name, bio=req.bio, allocation=req.allocation
+        )
         return {"character": store.save_character_profile(profile)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+
+    return _run_service(_create)
 
 
 @router.put("/characters/{profile_id}")
@@ -203,15 +199,18 @@ def update_character(profile_id: str, req: CharacterProfilePayload):
     existing = store.get_character_profile(profile_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="人物卡不存在")
-    try:
-        profile = _build_profile_dict(
+
+    def _update():
+        profile = build_character_profile_dict(
             profile_id,
-            req,
+            name=req.name,
+            bio=req.bio,
+            allocation=req.allocation,
             existing_starter_skill=existing.get("starter_skill"),
         )
         return {"character": store.save_character_profile(profile)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+
+    return _run_service(_update)
 
 
 @router.delete("/characters/{profile_id}")
@@ -296,6 +295,7 @@ class GridPlaceRequest(BaseModel):
     x: int = Field(ge=0)
     y: int = Field(ge=0)
     rotated: bool = False
+    rotation: int | None = Field(default=None, ge=0, le=3)
 
 
 class UseItemRequest(BaseModel):
@@ -307,16 +307,108 @@ class CastSkillRequest(BaseModel):
     target_id: str | None = Field(default=None, description="可选目标敌人 entity_id")
 
 
+class CombatAttackRequest(BaseModel):
+    target_id: str = Field(..., min_length=1, description="目标敌人 entity_id")
+    attr_name: str = Field(default="strength", description="攻击属性：strength / dexterity / intelligence")
+
+
+class EventChoiceRequest(BaseModel):
+    choice_id: str = Field(..., min_length=1, description="事件方案 ID")
+
+
+class TownActionRequest(BaseModel):
+    action_type: str = Field(
+        ...,
+        min_length=1,
+        description="城镇整备操作：camp_rest / resupply / calm_mind / leave_town",
+    )
+
+
+def _execute_logged_action(
+    action_fn: Callable[[], dict[str, Any]],
+    *,
+    log_key: str,
+    log_role: str,
+    summary_fn: Callable[[dict[str, Any]], str],
+    include_rolls: bool = True,
+    persist_rolls_in_log: bool = False,
+    persist_changes_in_log: bool = False,
+) -> dict[str, Any]:
+    """统一执行「快照前 → 领域动作 → 快照后 → Diff/Rolls → 写入剧情日志」管线"""
+
+    def _op() -> dict[str, Any]:
+        before_snap = service.get_snapshot()
+        result = action_fn()
+        after_snap = service.get_snapshot()
+        rolls = extract_rolls(result) if include_rolls else []
+        state_changes = diff_snapshots(before_snap, after_snap)
+        log_entry = store.append_narrative_log(
+            log_role,
+            summary_fn(result),
+            rolls=rolls if persist_rolls_in_log else None,
+            state_changes=state_changes if persist_changes_in_log else None,
+        )
+        return {
+            "result": result,
+            "rolls": rolls,
+            "state_changes": state_changes,
+            log_key: log_entry,
+            "snapshot": after_snap,
+        }
+
+    return _run_service(_op)
+
+
+@router.post("/combat/attack")
+def combat_attack(req: CombatAttackRequest):
+    """独立战斗界面直接发动确定性攻击，返回完整判定明细并向对话框写入最简记录"""
+    return _execute_logged_action(
+        lambda: service.attack(
+            attacker_id="player_1",
+            defender_id=req.target_id,
+            attr_name=req.attr_name,
+        ),
+        log_key="combat_log",
+        log_role="combat",
+        summary_fn=lambda res: build_minimal_combat_log("attack", res),
+    )
+
+
+@router.post("/event/choice")
+def resolve_event_choice(req: EventChoiceRequest):
+    """执行事件节点的结构化方案，返回掷骰明细、状态变化与最新快照"""
+    return _execute_logged_action(
+        lambda: service.resolve_event_choice(choice_id=req.choice_id),
+        log_key="event_log",
+        log_role="dm",
+        summary_fn=lambda res: str(res.get("summary") or f"执行方案 {req.choice_id}"),
+        persist_rolls_in_log=True,
+        persist_changes_in_log=True,
+    )
+
+
+@router.post("/town/action")
+def perform_town_action(req: TownActionRequest):
+    """执行城镇有限整备操作（休整 / 补给 / 减压 / 结束整备）"""
+    return _execute_logged_action(
+        lambda: service.town_action(action_type=req.action_type),
+        log_key="town_log",
+        log_role="system",
+        summary_fn=lambda res: str(res.get("summary") or "完成城镇整备"),
+        include_rolls=False,
+        persist_changes_in_log=True,
+    )
+
+
 @router.post("/skill")
 def cast_player_skill(req: CastSkillRequest):
-    """释放角色已习得的 MP 技能"""
-    try:
-        result = service.cast_skill(skill_ref=req.skill_id, target_id=req.target_id)
-        return {"result": result, "snapshot": service.get_snapshot()}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    """释放角色已习得的 MP 技能，返回判定明细并记录最简日志"""
+    return _execute_logged_action(
+        lambda: service.cast_skill(skill_ref=req.skill_id, target_id=req.target_id),
+        log_key="combat_log",
+        log_role="combat",
+        summary_fn=lambda res: build_minimal_combat_log("cast_skill", res),
+    )
 
 
 class LearnSkillRequest(BaseModel):
@@ -329,101 +421,101 @@ class LearnSkillRequest(BaseModel):
 @router.post("/skills/learn")
 def learn_pending_skill(req: LearnSkillRequest):
     """习得待领悟的新技能（满 4 个时替换指定旧技能）"""
-    try:
-        snapshot = service.learn_pending_skill(
-            skill_id=req.skill_id,
-            replace_skill_id=req.replace_skill_id,
-        )
-        return {"snapshot": snapshot}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(
+        lambda: {
+            "snapshot": service.learn_pending_skill(
+                skill_id=req.skill_id,
+                replace_skill_id=req.replace_skill_id,
+            )
+        }
+    )
 
 
 @router.delete("/skills/pending/{skill_id}")
 def discard_pending_skill(skill_id: str):
     """放弃单个待领悟技能"""
-    try:
-        return {"snapshot": service.discard_pending_skill(skill_id=skill_id)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(lambda: {"snapshot": service.discard_pending_skill(skill_id=skill_id)})
 
 
 @router.post("/inventory/use")
 def use_item_from_inventory(req: UseItemRequest):
     """主动使用背包中的消耗品或钥匙道具"""
-    try:
+
+    def _op():
+        before_snap = service.get_snapshot()
+        in_combat = is_snapshot_in_combat(before_snap)
         result = service.use_item(item_ref=req.item_id)
-        return {"result": result, "snapshot": service.get_snapshot()}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        after_snap = service.get_snapshot()
+        state_changes = diff_snapshots(before_snap, after_snap)
+        combat_log = None
+        if in_combat:
+            summary = build_minimal_combat_log("use_item", result)
+            combat_log = store.append_narrative_log("combat", summary)
+        return {
+            "result": result,
+            "rolls": [],
+            "state_changes": state_changes,
+            "combat_log": combat_log,
+            "snapshot": after_snap,
+        }
+
+    return _run_service(_op)
 
 
 @router.post("/inventory/loot/place")
 def place_loot_into_inventory(req: GridPlaceRequest):
     """从战利品弹窗拖拽道具放入物品栏格子"""
-    try:
-        snapshot = service.loot_place_item(
-            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
-        )
-        return {"snapshot": snapshot}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(
+        lambda: {
+            "snapshot": service.loot_place_item(
+                item_id=req.item_id,
+                x=req.x,
+                y=req.y,
+                rotated=req.rotated,
+                rotation=req.rotation,
+            )
+        }
+    )
 
 
 @router.post("/inventory/move")
 def move_item_in_inventory(req: GridPlaceRequest):
     """在物品栏格子内拖拽移动或旋转物品"""
-    try:
-        snapshot = service.move_inventory_item(
-            item_id=req.item_id, x=req.x, y=req.y, rotated=req.rotated
-        )
-        return {"snapshot": snapshot}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(
+        lambda: {
+            "snapshot": service.move_inventory_item(
+                item_id=req.item_id,
+                x=req.x,
+                y=req.y,
+                rotated=req.rotated,
+                rotation=req.rotation,
+            )
+        }
+    )
+
+
+@router.post("/inventory/sort")
+def sort_player_inventory():
+    """一键整理背包：占格数降序 first-fit 自动装箱"""
+    return _run_service(lambda: {"snapshot": service.sort_inventory()})
 
 
 @router.delete("/inventory/items/{item_id}")
 def delete_item_from_inventory(item_id: str):
     """删除/丢弃物品栏中的物品"""
-    try:
-        snapshot = service.delete_inventory_item(item_id=item_id)
-        return {"snapshot": snapshot}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(lambda: {"snapshot": service.delete_inventory_item(item_id=item_id)})
 
 
 @router.delete("/inventory/loot/{item_id}")
 def discard_single_loot(item_id: str):
     """丢弃单件待拾取战利品"""
-    try:
-        return {"snapshot": service.discard_pending_loot(item_id=item_id)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(lambda: {"snapshot": service.discard_pending_loot(item_id=item_id)})
 
 
 @router.post("/inventory/loot/clear")
 def clear_all_pending_loot():
     """放弃剩余全部待拾取战利品"""
-    try:
-        return {"snapshot": service.discard_pending_loot(item_id=None)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except ConcurrencyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    return _run_service(lambda: {"snapshot": service.discard_pending_loot(item_id=None)})
 
 
 @router.get("/items/catalog")

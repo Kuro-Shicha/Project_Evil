@@ -1,28 +1,35 @@
 import json
 import logging
 import os
-from pathlib import Path
 import time
 from typing import Any, Literal, TypedDict
 import uuid
 
-from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
+from app.agent.prompts import NARRATOR_PROMPT, PLANNER_PROMPT, SUGGESTION_PROMPT
 from app.core.diff import diff_snapshots, extract_rolls
-from app.core.models import Attributes, calculate_derived_vitals
+from app.core.llm_utils import strip_code_fence
 from app.core.rag import retrieve_game_context
-from app.database.store import ConcurrencyError, GameStore
-from app.services.game_services import GameService
+from app.database.store import ConcurrencyError
+from app.runtime import (
+    ensure_initialized as _runtime_ensure_initialized,
+    get_active_model_info as _get_active_model_info,
+    get_active_narrator_prompt,
+    get_llm as _get_llm,
+    service,
+    store,
+)
+
+
+def ensure_initialized() -> None:
+    """兼容入口：委托 runtime.ensure_initialized 并透传模块级 store/service（便于单测 patch）"""
+    _runtime_ensure_initialized(target_store=store, target_service=service)
 
 logger = logging.getLogger(__name__)
-
-# 加载 backend/.env
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 # 有边界多步决策硬上限（默认 2 步，绝对不超过 3 步，严禁无限循环）
 MAX_AGENT_STEPS = max(1, min(3, int(os.getenv("AGENT_MAX_STEPS", "2"))))
@@ -33,7 +40,6 @@ class SuccessEffectSpec(BaseModel):
     target_id: str | None = None
     name: str = ""
     attr: str = ""
-    polarity: Literal["debuff", "buff"] = "buff"
 
 
 class PlannedAction(BaseModel):
@@ -74,57 +80,10 @@ EVENT_TYPE_LABEL = {
     "rest": "休整事件",
 }
 
-PLANNER_PROMPT = """你是一个 TRPG 规则路由助手（DM 裁判）。
-请根据【当前节点、当前触发的随机事件(active_event)、是否已结束(event_resolved)、相邻节点、存活敌人、节点NPC、玩家背包道具、MP与已习得技能(player_skills)、已完成步骤(prior_steps)与检索资料(rag_hits)】和【玩家自由输入】，把玩家当前这一步的行动映射到以下 9 种原子动作之一，并输出严格 JSON（不要加 markdown 代码块）：
-
-规则说明：节点类型只影响随机事件生成概率，当前可执行什么动作完全取决于 current_node.active_event（事件类型：combat / encounter / rest）与 event_resolved 状态：
-1. 移动场景（仅当 event_resolved 为 true 时才能离开当前节点；target 必须严格取自 neighbors 中的 node_id）：
-   {"type": "move", "target": "目标node_id"}
-2. 普通攻击（仅当 active_event.event_type 为 "combat"、event_resolved 为 false 且有存活敌人时；仅允许 strength / dexterity / intelligence，其中 intelligence 法术攻击消耗 10 MP，严禁使用 fortune 或 tolerance 攻击）：
-   {"type": "attack", "target": "敌人entity_id", "attr_name": "strength|dexterity|intelligence"}
-3. 释放魔力技能（仅允许使用 player_skills 中角色已习得的技能；self 技能战斗内外皆可用，enemy 技能需在战斗中指定存活敌人 target；skill_id 必须严格取自 player_skills 中的 skill_id 或技能名）：
-   {"type": "cast_skill", "skill_id": "已习得技能的skill_id或名称", "target": "可选敌人entity_id"}
-4. 自由属性检定（在未结束的 encounter / rest / combat 事件中尝试任意非直接砍杀的行动，如扫描弱点、致盲、威慑、鼓舞、潜行、破解机关、交涉等；风险等级由后端规则引擎根据节点难度自动裁定，你无需也禁止指定 risk_level）：
-   {"type": "attribute_check", "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance", "intent_summary": "一句话概括玩家行动", "success_effect": {"target": "enemy|self", "target_id": "可选敌人entity_id", "name": "2~6字状态名", "attr": "受影响的6维属性名", "polarity": "debuff|buff"}}
-5. 休整恢复（仅当 active_event.event_type 为 "rest"、event_resolved 为 false 且玩家表示休息/治疗/恢复/整备时）：
-   {"type": "rest"}
-6. 使用背包道具（当玩家明确要使用背包中的药水/消耗品/钥匙时，item_id 优先取自 player_inventory 中的 item_id 或精确名称）：
-   {"type": "use_item", "item_id": "道具item_id或名称"}
-7. 开锁（当玩家试图开启上锁的门/区域/宝箱时；是否有钥匙由后端严格校验）：
-   {"type": "unlock", "target": "可选目标node_id"}
-8. 与 NPC 对话（当玩家与当前节点的 NPC 交谈、打听情报时，npc_id 取自 node_npcs 中的 npc_id 或名称）：
-   {"type": "talk_npc", "npc_id": "NPC的npc_id或名称", "topic": "玩家想问的话题"}
-9. 纯观察/发呆/闲聊（无需检定、不改变状态）：
-   {"type": "wait"}
-
-多步复合指令说明：
-- 仅当玩家一句话明确包含两个连续动作（如“用钥匙开锁并进入迷雾森林”“先喝治疗药水再攻击哥布林”）且当前是第 1 步时，可在 JSON 中附加 `"continue_after": true, "follow_up_hint": "下一步简短动作"`；
-- 单一动作务必保持 `"continue_after": false`（或省略），严禁无故多步。
-
-严禁编造任何骰点或伤害数值。只返回合法 JSON。
-"""
-
-NARRATOR_PROMPT = """你是 TRPG 主持人，负责根据【真实执行结果】、【当前节点状态】与【检索到的设定/NPC/历史资料(rag_hits)】用中文写出本回合发生的事实。
-
-写作要求（严格遵守）：
-1. 忠实反映真实骰点、伤害、血量和生死结果，绝不篡改数值；若动作被规则拦截，直接说明原因；严格遵守 rag_hits 中的世界观、NPC 身份与已发生的历史事实，不得编造矛盾设定。
-2. 只写具体动作、物理细节和环境反馈（声音、触感、动作结果），用短句，控制在 50~120 字。
-3. 禁用以下 AI 套话与腔调：
-   - 禁止“仿佛”“宛如”“似乎在诉说”“空气凝固”“寒意顺着脊背”“命运”“未知的挑战”等浮夸修辞；
-   - 禁止“不仅……而且……”“然而”“与此同时”“值得注意的是”等论文/翻译腔连接词；
-   - 禁止在结尾向玩家反问（如“你接下来打算怎么办？”）、禁止总结升华、禁止列选项。
-4. 交代完本回合的直接后果就干脆结束。
-5. 在叙事中，绝对不要出现“敏捷检定94，大失败。生命52→37”这样的数值描述，数值只在 rolls 中体现，叙事中只写动作结果和环境反馈。
-"""
-
-SUGGESTION_PROMPT = """根据【当前世界观、节点状态、当前随机事件(active_event)、是否允许移动(can_move)、相邻节点、存活敌人、背包物品与最近叙事】，给出 3 条不同思路的玩家参考行动。
-
-规则：
-1. can_move 为 false 时，说明当前节点的随机事件尚未结束，3 条必须都针对解决当前随机事件（combat 针对战斗，rest 可休整或探索，encounter 针对化解当前遭遇），禁止建议离开当前节点。
-2. can_move 为 true 时，说明当前节点的随机事件已结束且不会重复触发，3 条应以“前往不同相邻节点”为主。
-3. 每条 6~16 个字，口语、直接写具体动作（如“撬开铁箱”“绕到背后砍一刀”“原地休整恢复”“前往迷雾森林”），禁止“我试图谨慎地……”这类翻译腔。
-4. 只输出严格 JSON 字符串数组，不要加 markdown 代码块。
-"""
+# 各角色输出上限：防止模型跑飞的止损阀，正常输出远低于此值
+PLANNER_MAX_TOKENS = 400
+SUGGESTION_MAX_TOKENS = 200
+NARRATOR_MAX_TOKENS = 600
 
 
 class GameState(TypedDict, total=False):
@@ -155,112 +114,6 @@ class GameState(TypedDict, total=False):
     trace: dict
 
 
-# 全局持久化和服务对象（通过 GAME_DB_PATH 配置落盘路径，默认 backend/data/game.db）
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-_raw_db_path = os.getenv("GAME_DB_PATH", "data/game.db").strip() or "data/game.db"
-_resolved_db = Path(_raw_db_path)
-DB_PATH = _resolved_db if _resolved_db.is_absolute() else (BACKEND_DIR / _resolved_db)
-store = GameStore(f"sqlite:///{DB_PATH.as_posix()}")
-
-
-def _get_active_model_info() -> dict[str, str]:
-    active = store.get_active_llm_config()
-    if active is not None and active.get("api_key", "").strip():
-        return {
-            "name": str(active.get("name", "")),
-            "model": str(active.get("model", "")),
-            "base_url": str(active.get("base_url", "")),
-        }
-    return {
-        "name": "env",
-        "model": os.getenv("LLM_MODEL", "gpt-4o-mini"),
-        "base_url": os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
-    }
-
-
-def _get_llm() -> ChatOpenAI:
-    """动态读取当前激活的 LLM 配置（带显式超时与重试，前端热切换后立即生效）"""
-    timeout = float(os.getenv("LLM_TIMEOUT", "30"))
-    max_retries = int(os.getenv("LLM_MAX_RETRIES", "2"))
-
-    active = store.get_active_llm_config()
-    if active is not None and active.get("api_key", "").strip():
-        return ChatOpenAI(
-            api_key=active["api_key"],
-            base_url=active["base_url"],
-            model=active["model"],
-            temperature=float(active.get("temperature", 0.7)),
-            timeout=timeout,
-            max_retries=max_retries,
-        )
-
-    api_key = os.getenv("LLM_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("未检测到可用 LLM 配置，请在主界面的「LLM 模型配置」中添加并激活一个模型")
-    return ChatOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
-        model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
-        temperature=0.7,
-        timeout=timeout,
-        max_retries=max_retries,
-    )
-
-
-service = GameService(store, llm_provider=_get_llm)
-
-
-def ensure_initialized() -> None:
-    """应用启动时安全初始化默认存档与种子数据：绝不在异常时静默清空现有存档"""
-    world = store.get_world()
-    if world is None:
-        logger.info("未检测到现有存档，初始化默认世界剧本")
-        service.init_demo_world()
-
-    if not store.list_character_profiles():
-        _default_alloc = {
-            "strength": 15,
-            "dexterity": 15,
-            "intelligence": 10,
-            "fortune": 10,
-            "will": 5,
-            "tolerance": 5,
-        }
-        _default_attrs = Attributes.from_player_allocation(**_default_alloc)
-        _default_hp, _default_mp = calculate_derived_vitals(_default_attrs)
-        _starter = service._safe_generate_skill(
-            context="角色「艾伦」的初始招牌技能。简介：曾在灰雾边陲服役的流浪剑士，擅长正面交锋与野外求生。",
-            preferred_attr="strength",
-        )
-        store.save_character_profile(
-            {
-                "profile_id": "char_default_allen",
-                "name": "艾伦",
-                "bio": "曾在灰雾边陲服役的流浪剑士，擅长正面交锋与野外求生。",
-                "allocation": _default_alloc,
-                "attributes": _default_attrs.model_dump(),
-                "max_hp": _default_hp,
-                "max_mp": _default_mp,
-                "starter_skill": _starter.model_dump(mode="json"),
-            }
-        )
-
-    if not store.list_llm_configs():
-        env_key = os.getenv("LLM_API_KEY", "").strip()
-        if env_key:
-            store.save_llm_config(
-                {
-                    "config_id": "llm_env_default",
-                    "name": "默认配置 (.env)",
-                    "base_url": os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
-                    "model": os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                    "api_key": env_key,
-                    "temperature": float(os.getenv("LLM_TEMPERATURE", "0.7")),
-                    "is_active": True,
-                }
-            )
-
-
 def _emit_stream(payload: dict) -> None:
     """向 LangGraph custom 流推送数据（供 FastAPI SSE 实时转发；invoke 模式下自动忽略）"""
     try:
@@ -271,11 +124,7 @@ def _emit_stream(payload: dict) -> None:
 
 def _parse_json(raw: str) -> Any:
     """清理模型偶发输出的 ```json 代码块围栏并解析"""
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
-    return json.loads(text)
+    return json.loads(strip_code_fence(raw))
 
 
 def _validate_planned_action(raw: str) -> dict[str, Any]:
@@ -364,7 +213,7 @@ def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> l
         "inventory_items": inv_items,
         "recent_narrative": recent_narrative[-300:] if recent_narrative else "",
     }
-    resp = llm.invoke(
+    resp = llm.bind(max_tokens=SUGGESTION_MAX_TOKENS).invoke(
         [
             SystemMessage(content=SUGGESTION_PROMPT),
             HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
@@ -502,7 +351,7 @@ def plan_node(state: GameState) -> dict:
 
     try:
         llm = _get_llm()
-        resp = llm.invoke(messages)
+        resp = llm.bind(max_tokens=PLANNER_MAX_TOKENS).invoke(messages)
         raw_output = str(resp.content)
         action = _validate_planned_action(raw_output)
         if action.get("type") == "wait":
@@ -531,7 +380,7 @@ def plan_node(state: GameState) -> dict:
         )
         logger.warning("plan_node 首次输出解析失败，尝试自动修复重试: %s", first_err)
         try:
-            repair_resp = llm.invoke(
+            repair_resp = llm.bind(max_tokens=PLANNER_MAX_TOKENS).invoke(
                 [
                     *messages,
                     HumanMessage(
@@ -806,7 +655,7 @@ def execute_node(state: GameState) -> dict:
 def evaluate_next_node(state: GameState) -> dict:
     """
     有边界多步决策评估节点：
-    - 严格受 max_steps 上限约束（默认 2 步，绝不无限循环）
+    - 严格受 max_steps 上限约束（默认 2 步）
     - 若动作失败、未请求继续、或游戏结束，直接进入叙事
     - 若下一步涉及高危战斗/首领节点或玩家低血量风险，暂停自动续步并生成玩家确认点
     """
@@ -870,14 +719,6 @@ def _route_after_evaluate(state: GameState) -> Literal["plan", "narrate"]:
     return "plan" if state.get("next_route") == "plan" else "narrate"
 
 
-def get_active_narrator_prompt() -> str:
-    """读取用户自定义的 DM 叙事提示词（未设置时返回系统默认提示词）"""
-    custom = store.get_setting("narrator_prompt")
-    if custom and custom.strip():
-        return custom.strip()
-    return NARRATOR_PROMPT
-
-
 def _build_and_persist_trace(state: GameState, narrate_ms: int) -> dict[str, Any]:
     timings = dict(state.get("timings_ms") or {})
     timings["narrate_ms"] = narrate_ms
@@ -918,7 +759,7 @@ def narrate_node(state: GameState) -> dict:
     snapshot = state["snapshot"]
     header = _format_status_header(snapshot)
 
-    # 若规划器阶段模型调用失败，直接向玩家明确反馈，不掩盖为“角色等待”
+    # 若规划器阶段模型调用失败，直接向玩家明确反馈
     if state.get("fallback_reason") == "model_error":
         err_story = (
             f"【模型调用失败】{state.get('model_error_message') or '无法连接大语言模型'}。"
@@ -964,7 +805,7 @@ def narrate_node(state: GameState) -> dict:
     chunks: list[str] = []
     try:
         llm = _get_llm()
-        for chunk in llm.stream(
+        for chunk in llm.bind(max_tokens=NARRATOR_MAX_TOKENS).stream(
             [
                 SystemMessage(content=dynamic_system_prompt),
                 HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
