@@ -2,8 +2,15 @@ import random
 from typing import Any
 
 from app.core.dice import CheckOutcome
-from app.core.models import Entity, EventType, MAX_PLAYER_SKILLS, Skill, StatusEffect
-from app.core.skill_generator import fallback_skill_for_attr, generate_skill_via_llm
+from app.core.models import (
+    EnemyIntent,
+    Entity,
+    EventType,
+    MapNode,
+    NodeEvent,
+    Skill,
+    StatusEffect,
+)
 
 
 COMBAT_ATTACK_ATTRS = ("strength", "dexterity", "intelligence")
@@ -12,153 +19,7 @@ ENEMY_SPELL_MP_COST = 10
 
 
 class CombatMixin:
-    """战斗回合裁决模块：多意图敌人 AI、六维属性全链路联动、动态 LLM 技能系统（上限 4 个）与 Boss 通关判定"""
-
-    def _safe_generate_skill(
-        self,
-        context: str,
-        world_meta: dict[str, Any] | None = None,
-        preferred_attr: str = "strength",
-        existing_names: list[str] | None = None,
-    ) -> Skill:
-        """优先调用 LLM 动态生成技能，失败或离线时自动降级到本地兜底模板"""
-        taken = set(existing_names or [])
-        if self.llm_provider is not None:
-            try:
-                llm = self.llm_provider()
-                skill = generate_skill_via_llm(
-                    llm=llm,
-                    context=context,
-                    world_meta=world_meta,
-                    preferred_attr=preferred_attr,
-                    existing_names=list(taken),
-                )
-                if skill.name not in taken:
-                    return skill
-            except Exception:
-                pass
-        return fallback_skill_for_attr(preferred_attr=preferred_attr, existing_names=taken)
-
-    @staticmethod
-    def _grant_skill_to_player(
-        player: Entity, new_skill: Skill
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """
-        向玩家授予新技能（严格守住上限 MAX_PLAYER_SKILLS = 4）：
-        - 未满 4 个时直接习得，返回 (learned_skill, None)
-        - 已满 4 个时放入 pending_skills 等待玩家选择替换或放弃，返回 (None, pending_skill)
-        """
-        if len(player.skills) < MAX_PLAYER_SKILLS:
-            player.skills.append(new_skill)
-            return new_skill.model_dump(mode="json"), None
-
-        player.pending_skills.append(new_skill)
-        if len(player.pending_skills) > 3:
-            player.pending_skills = player.pending_skills[-3:]
-        return None, new_skill.model_dump(mode="json")
-
-    def _maybe_grant_combat_skill(
-        self,
-        player: Entity,
-        world_meta: dict[str, Any],
-        node_name: str,
-        killed_names: str,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """战斗胜利后按概率由 LLM 领悟新技能（未满 2 个技能时必得 1 个，之后 50% 概率）"""
-        chance = 1.0 if len(player.skills) < 2 else 0.5
-        if random.random() > chance:
-            return None, None
-        eff = player.get_effective_attributes().model_dump()
-        top_attr = max(eff, key=lambda k: eff[k])
-        existing = [s.name for s in player.skills] + [s.name for s in player.pending_skills]
-        skill = self._safe_generate_skill(
-            context=f"玩家在【{node_name}】击败敌人「{killed_names}」后从实战中领悟的新技能",
-            world_meta=world_meta,
-            preferred_attr=top_attr,
-            existing_names=existing,
-        )
-        return self._grant_skill_to_player(player, skill)
-
-    def learn_pending_skill(
-        self,
-        skill_id: str,
-        replace_skill_id: str | None = None,
-        player_id: str = "player_1",
-    ) -> dict:
-        """从待领悟列表中习得新技能（已满 4 个时必须指定 replace_skill_id 替换旧技能）"""
-        with self._lock:
-            world = self.store.get_world()
-            player = self.store.get_entity(player_id)
-            if world is None or player is None:
-                raise ValueError("世界或玩家不存在")
-
-            pending = next((s for s in player.pending_skills if s.skill_id == skill_id), None)
-            if pending is None:
-                raise ValueError("待领悟技能列表中不存在该技能")
-
-            replaced_name: str | None = None
-            if len(player.skills) >= MAX_PLAYER_SKILLS:
-                if not replace_skill_id:
-                    raise ValueError(f"技能栏已满（最多 {MAX_PLAYER_SKILLS} 个技能），请指定要替换的旧技能")
-                idx = next(
-                    (i for i, s in enumerate(player.skills) if s.skill_id == replace_skill_id),
-                    None,
-                )
-                if idx is None:
-                    raise ValueError("指定的待替换旧技能不存在")
-                replaced_name = player.skills[idx].name
-                player.skills[idx] = pending
-            else:
-                player.skills.append(pending)
-
-            player.pending_skills = [s for s in player.pending_skills if s.skill_id != skill_id]
-
-            new_version = world["version"] + 1
-            self.store.commit_turn(
-                version=new_version,
-                action_count=world["action_count"],
-                current_node_id=world["current_node_id"],
-                expected_version=world["version"],
-                entities=[player],
-                events=[
-                    (
-                        new_version,
-                        "skill_learned",
-                        {
-                            "skill_id": pending.skill_id,
-                            "skill_name": pending.name,
-                            "replaced_skill_id": replace_skill_id,
-                            "replaced_skill_name": replaced_name,
-                        },
-                    )
-                ],
-            )
-            return self.get_snapshot()
-
-    def discard_pending_skill(
-        self, skill_id: str | None = None, player_id: str = "player_1"
-    ) -> dict:
-        """放弃单个或全部待领悟的新技能"""
-        with self._lock:
-            world = self.store.get_world()
-            player = self.store.get_entity(player_id)
-            if world is None or player is None:
-                raise ValueError("世界或玩家不存在")
-
-            if skill_id is None:
-                player.pending_skills = []
-            else:
-                player.pending_skills = [s for s in player.pending_skills if s.skill_id != skill_id]
-
-            new_version = world["version"] + 1
-            self.store.commit_turn(
-                version=new_version,
-                action_count=world["action_count"],
-                current_node_id=world["current_node_id"],
-                expected_version=world["version"],
-                entities=[player],
-            )
-            return self.get_snapshot()
+    """战斗回合裁决模块：多意图敌人 AI、六维属性全链路联动与 Boss 通关判定"""
 
     @staticmethod
     def _choose_enemy_intent(enemy: Entity) -> str:
@@ -188,14 +49,78 @@ class CombatMixin:
         def_dex = defender.get_effective_attributes().dexterity
         return max(-10, min(15, (def_dex - atk_dex) // 3))
 
+    def _build_enemy_intent(
+        self, enemy: Entity, player: Entity | None = None
+    ) -> EnemyIntent:
+        """为存活敌人预生成下一回合的明牌意图与预计伤害（杀戮尖塔式战术预告）"""
+        intent = self._choose_enemy_intent(enemy)
+        eff = enemy.get_effective_attributes()
+        p_tol = player.get_effective_attributes().tolerance if player else 35
+        p_will = player.get_effective_attributes().will if player else 35
+
+        if intent == "power_attack":
+            est = max(7, eff.strength // 2 - p_tol // 4 + 2)
+            return EnemyIntent(
+                action_type="power_attack",
+                label="强力猛击",
+                attr_name="strength",
+                estimated_damage=est,
+                summary=f"预计 {est} 伤",
+            )
+        if intent == "agile_strike":
+            est = max(6, eff.dexterity // 2 - p_tol // 5)
+            return EnemyIntent(
+                action_type="agile_strike",
+                label="迅捷突袭",
+                attr_name="dexterity",
+                estimated_damage=est,
+                summary=f"预计 {est} 伤 · 高敏",
+            )
+        if intent == "spell_cast":
+            est = max(8, eff.intelligence // 2 - p_will // 5 + 3)
+            return EnemyIntent(
+                action_type="spell_cast",
+                label="秘法冲击",
+                attr_name="intelligence",
+                estimated_damage=est,
+                summary=f"预计 {est} 伤 · 穿甲",
+            )
+        if intent == "intimidate":
+            return EnemyIntent(
+                action_type="intimidate",
+                label="威慑压迫",
+                attr_name="will",
+                estimated_damage=0,
+                summary="施加「震慑」减攻",
+            )
+        return EnemyIntent(
+            action_type="guard_recover",
+            label="重整架势",
+            attr_name="tolerance",
+            estimated_damage=0,
+            summary="回复生命 / 稳固架势",
+        )
+
     def _resolve_enemy_attack(
-        self, enemy: Entity, player: Entity, difficulty: int
+        self,
+        enemy: Entity,
+        player: Entity,
+        difficulty: int,
+        *,
+        damage_mult: float = 1.0,
+        newly_applied_player_statuses: set[str] | None = None,
+        newly_applied_enemy_statuses: dict[str, set[str]] | None = None,
     ) -> dict[str, Any]:
-        """单个存活敌人的多样化确定性行动回合（6 维属性全部生效）"""
+        """单个存活敌人的多样化确定性行动回合（严格执行上回合预告的 next_intent，并在结束后刷新下回合意图）"""
         eff = enemy.get_effective_attributes()
         base = enemy.attributes
         player_eff = player.get_effective_attributes()
-        intent = self._choose_enemy_intent(enemy)
+        if enemy.next_intent is not None:
+            intent = enemy.next_intent.action_type
+            if intent == "spell_cast" and enemy.mp < ENEMY_SPELL_MP_COST:
+                intent = self._choose_enemy_intent(enemy)
+        else:
+            intent = self._choose_enemy_intent(enemy)
 
         morale_penalty = 6 if eff.will <= base.will - 8 else 0
         fortune_penalty = 4 if eff.fortune <= base.fortune - 8 else 0
@@ -236,6 +161,8 @@ class CombatMixin:
                 damage = base_dmg + 6
                 eff_obj = StatusEffect(name="失衡", modifier={"dexterity": -8}, duration=2)
                 self._apply_status_effect(player, eff_obj)
+                if newly_applied_player_statuses is not None:
+                    newly_applied_player_statuses.add(eff_obj.name)
                 applied_status = eff_obj.name
             elif outcome == CheckOutcome.SUCCESS:
                 damage = base_dmg
@@ -258,6 +185,8 @@ class CombatMixin:
                 damage = base_dmg + 7
                 eff_obj = StatusEffect(name="魔力灼烧", modifier={"intelligence": -8}, duration=2)
                 self._apply_status_effect(player, eff_obj)
+                if newly_applied_player_statuses is not None:
+                    newly_applied_player_statuses.add(eff_obj.name)
                 applied_status = eff_obj.name
             elif outcome == CheckOutcome.SUCCESS:
                 damage = base_dmg
@@ -280,15 +209,21 @@ class CombatMixin:
                     name="震慑", modifier={"strength": -10, "will": -8}, duration=2
                 )
                 self._apply_status_effect(player, eff_obj)
+                if newly_applied_player_statuses is not None:
+                    newly_applied_player_statuses.add(eff_obj.name)
                 applied_status = eff_obj.name
             elif outcome in (CheckOutcome.SUCCESS, CheckOutcome.HARD_SUCCESS):
                 eff_obj = StatusEffect(name="震慑", modifier={"strength": -6}, duration=2)
                 self._apply_status_effect(player, eff_obj)
+                if newly_applied_player_statuses is not None:
+                    newly_applied_player_statuses.add(eff_obj.name)
                 applied_status = eff_obj.name
             elif outcome == CheckOutcome.CRITICAL_FAILURE:
-                self._apply_status_effect(
-                    enemy, StatusEffect(name="士气溃散", modifier={"will": -8}, duration=2)
-                )
+                eff_obj = StatusEffect(name="士气溃散", modifier={"will": -8}, duration=2)
+                self._apply_status_effect(enemy, eff_obj)
+                if newly_applied_enemy_statuses is not None:
+                    newly_applied_enemy_statuses.setdefault(enemy.entity_id, set()).add(eff_obj.name)
+                applied_status = eff_obj.name
 
         else:  # guard_recover
             action_label = "重整架势"
@@ -300,10 +235,11 @@ class CombatMixin:
             if outcome == CheckOutcome.CRITICAL_SUCCESS:
                 healed_hp = min(enemy.max_hp - enemy.hp, max(10, stat_val // 3))
                 enemy.hp += healed_hp
-                self._apply_status_effect(
-                    enemy, StatusEffect(name="架势稳固", modifier={"tolerance": 10}, duration=2)
-                )
-                applied_status = "架势稳固"
+                eff_obj = StatusEffect(name="架势稳固", modifier={"tolerance": 10}, duration=2)
+                self._apply_status_effect(enemy, eff_obj)
+                if newly_applied_enemy_statuses is not None:
+                    newly_applied_enemy_statuses.setdefault(enemy.entity_id, set()).add(eff_obj.name)
+                applied_status = eff_obj.name
             elif outcome in (CheckOutcome.SUCCESS, CheckOutcome.HARD_SUCCESS):
                 healed_hp = min(enemy.max_hp - enemy.hp, max(6, stat_val // 4))
                 enemy.hp += healed_hp
@@ -316,9 +252,14 @@ class CombatMixin:
                 enemy.is_alive = False
 
         if damage > 0:
+            if damage_mult < 1.0:
+                damage = max(1, int(round(damage * damage_mult)))
             player.hp = max(0, player.hp - damage)
             if player.hp == 0:
                 player.is_alive = False
+
+        # 为仍存活的敌人预生成下一回合明牌意图
+        enemy.next_intent = self._build_enemy_intent(enemy, player) if enemy.is_alive else None
 
         return {
             "attacker_id": enemy.entity_id,
@@ -345,8 +286,34 @@ class CombatMixin:
             "enemy_is_alive": enemy.is_alive,
         }
 
+    @staticmethod
+    def _split_initiative(
+        player: Entity, alive_enemies: list[Entity]
+    ) -> tuple[list[Entity], list[Entity], list[str]]:
+        """按有效敏捷划分先攻/后手敌人并生成展示用先攻序列"""
+        player_dex = player.get_effective_attributes().dexterity
+        faster = sorted(
+            [e for e in alive_enemies if e.get_effective_attributes().dexterity > player_dex],
+            key=lambda x: x.get_effective_attributes().dexterity,
+            reverse=True,
+        )
+        slower = sorted(
+            [e for e in alive_enemies if e.get_effective_attributes().dexterity <= player_dex],
+            key=lambda x: x.get_effective_attributes().dexterity,
+            reverse=True,
+        )
+        order = [e.name for e in faster] + [player.name] + [e.name for e in slower]
+        return faster, slower, order
+
     def _run_enemy_phase(
-        self, enemies: list[Entity], player: Entity, difficulty: int
+        self,
+        enemies: list[Entity],
+        player: Entity,
+        difficulty: int,
+        *,
+        damage_mult: float = 1.0,
+        newly_applied_player_statuses: set[str] | None = None,
+        newly_applied_enemy_statuses: dict[str, set[str]] | None = None,
     ) -> list[dict[str, Any]]:
         """按有效敏捷从高到低依次执行存活敌人的行动回合"""
         turns: list[dict[str, Any]] = []
@@ -360,8 +327,202 @@ class CombatMixin:
                 break
             if not enemy.is_alive:
                 continue
-            turns.append(self._resolve_enemy_attack(enemy, player, difficulty))
+            turns.append(
+                self._resolve_enemy_attack(
+                    enemy,
+                    player,
+                    difficulty,
+                    damage_mult=damage_mult,
+                    newly_applied_player_statuses=newly_applied_player_statuses,
+                    newly_applied_enemy_statuses=newly_applied_enemy_statuses,
+                )
+            )
         return turns
+
+    @staticmethod
+    def _tick_skill_cooldowns(entity: Entity, skip_skill_id: str | None = None) -> None:
+        """回合结束时令所有技能冷却 -1（跳过本回合刚刚施放的技能）"""
+        for sk in entity.skills:
+            if skip_skill_id and sk.skill_id == skip_skill_id:
+                continue
+            if sk.current_cooldown > 0:
+                sk.current_cooldown = max(0, sk.current_cooldown - 1)
+
+    @staticmethod
+    def _reset_combat_skill_state(entity: Entity) -> None:
+        """战斗结束时重置所有技能冷却、连携记录与快速道具额度"""
+        for sk in entity.skills:
+            sk.current_cooldown = 0
+        entity.last_skill_id = None
+        entity.combat_item_used_this_turn = False
+
+    def _settle_combat_kills_and_victory(
+        self,
+        *,
+        world: dict[str, Any],
+        current_node: MapNode,
+        evt: NodeEvent,
+        player: Entity,
+        alive_before: list[Entity],
+        node_enemy_map: dict[str, Entity],
+        kill_context_prefix: str,
+    ) -> tuple[list[Entity], list[dict], str | None, dict | None, dict | None, bool]:
+        """统一结算本回合击败敌人后的金币、战利品、技能三选一与通关状态"""
+        newly_killed = [e for e in alive_before if not e.is_alive]
+        dropped_loot: list[dict] = []
+        loot_error: str | None = None
+        learned_skill: dict | None = None
+        pending_skill: dict | None = None
+
+        all_dead = bool(node_enemy_map) and all(not e.is_alive for e in node_enemy_map.values())
+        victory_now = False
+        is_elite = current_node.risk_level == "elite" or current_node.special_tag == "elite"
+        if all_dead and not current_node.event_resolved:
+            evt.resolved = True
+            current_node.active_event = evt
+            current_node.event_resolved = True
+            self._reset_combat_skill_state(player)
+            if current_node.is_boss_node and player.is_alive:
+                victory_now = True
+
+        # 击败敌人发放远征金币（普通 +25 / 精英 +55 / 首领 +100）
+        if newly_killed and player.is_player and player.is_alive:
+            per_kill_gold = 100 if current_node.is_boss_node else (55 if is_elite else 25)
+            player.gold += per_kill_gold * len(newly_killed)
+
+        # 仅在玩家存活且非 Boss 通关时掉落异形战利品
+        if newly_killed and player.is_player and player.is_alive and not victory_now:
+            fortune_val = player.get_effective_attributes().fortune
+            killed_names = "、".join(e.name for e in newly_killed)
+            context_desc = f"{kill_context_prefix}击败了敌人「{killed_names}」"
+            loot_items, loot_error = self._safe_generate_loot(
+                world=world,
+                fortune_value=fortune_val + (15 if is_elite else 0),
+                count=2 * len(newly_killed),
+                context=context_desc,
+            )
+            if loot_items:
+                player.inventory.pending_loot.extend(loot_items)
+                dropped_loot = [i.model_dump(mode="json") for i in loot_items]
+
+        if all_dead and not victory_now and newly_killed and player.is_player and player.is_alive:
+            self._maybe_grant_combat_skill_choices(
+                player=player,
+                world_meta=world.get("meta") or {},
+                node_name=current_node.node_name,
+                killed_names="、".join(e.name for e in newly_killed),
+                is_elite=is_elite,
+            )
+
+        return newly_killed, dropped_loot, loot_error, learned_skill, pending_skill, victory_now
+
+    def defend(self, player_id: str = "player_1") -> dict:
+        """防守架势（杀戮尖塔核心战术动作）：本回合受击伤害减半、恢复 +8 MP、压力 -5，并执行敌人明牌意图"""
+        with self._lock:
+            world = self.store.get_world()
+            if world is None:
+                raise RuntimeError("世界尚未初始化")
+            current_node = self.store.get_node(world["current_node_id"])
+            player = self.store.get_entity(player_id)
+            if current_node is None or player is None:
+                raise ValueError("节点或玩家不存在")
+            self._ensure_game_active(world, player)
+
+            evt = current_node.active_event
+            if evt is None or evt.event_type != EventType.COMBAT or current_node.event_resolved:
+                raise ValueError(f"当前位于【{current_node.node_name}】，没有进行中的战斗，无需防守架势")
+
+            node_enemy_map = self._load_node_enemies(current_node)
+            alive_before = [e for e in node_enemy_map.values() if e.is_alive]
+            if not alive_before:
+                raise ValueError("当前节点没有存活的敌人")
+
+            healed_mp = min(player.max_mp - player.mp, 8)
+            player.mp += healed_mp
+            stress_before = player.stress
+            player.stress = max(0, player.stress - 5)
+            stress_delta = player.stress - stress_before
+
+            newly_applied_player_statuses: set[str] = set()
+            newly_applied_enemy_statuses: dict[str, set[str]] = {}
+            enemy_turns = self._run_enemy_phase(
+                alive_before,
+                player,
+                current_node.difficulty,
+                damage_mult=0.5,
+                newly_applied_player_statuses=newly_applied_player_statuses,
+                newly_applied_enemy_statuses=newly_applied_enemy_statuses,
+            )
+
+            self._tick_status_effects(player, skip_names=newly_applied_player_statuses)
+            for en in node_enemy_map.values():
+                self._tick_status_effects(
+                    en, skip_names=newly_applied_enemy_statuses.get(en.entity_id)
+                )
+            self._tick_skill_cooldowns(player)
+            player.combat_item_used_this_turn = False
+
+            (
+                newly_killed,
+                dropped_loot,
+                loot_error,
+                learned_skill,
+                pending_skill,
+                victory_now,
+            ) = self._settle_combat_kills_and_victory(
+                world=world,
+                current_node=current_node,
+                evt=evt,
+                player=player,
+                alive_before=alive_before,
+                node_enemy_map=node_enemy_map,
+                kill_context_prefix=f"玩家在【{current_node.node_name}】采取防守架势期间",
+            )
+
+            updated_meta = self._build_updated_meta(world, player, victory_now)
+            new_version = world["version"] + 1
+            payload: dict[str, Any] = {
+                "action": "defend",
+                "player_id": player.entity_id,
+                "healed_mp": healed_mp,
+                "stress_delta": stress_delta,
+                "enemy_turns": enemy_turns,
+                "dropped_loot": dropped_loot,
+                "loot_error": loot_error,
+                "learned_skill": learned_skill,
+                "pending_skill": pending_skill,
+                "player_hp": player.hp,
+                "player_mp": player.mp,
+                "player_is_alive": player.is_alive,
+                "combat_ended": current_node.event_resolved,
+                "victory": victory_now,
+            }
+            events_to_append: list[tuple[int, str, dict[str, Any]]] = [
+                (new_version, "defend", payload)
+            ]
+            for dead_enemy in newly_killed:
+                new_version += 1
+                events_to_append.append(
+                    (
+                        new_version,
+                        "entity_died",
+                        {"entity_id": dead_enemy.entity_id, "killed_by": player.entity_id},
+                    )
+                )
+            new_version = self._append_victory_event(
+                events_to_append, new_version, victory_now, player, current_node, updated_meta
+            )
+            self.store.commit_turn(
+                version=new_version,
+                action_count=world["action_count"],
+                current_node_id=world["current_node_id"],
+                expected_version=world["version"],
+                entities=[player, *node_enemy_map.values()],
+                nodes=[current_node],
+                events=events_to_append,
+                meta=updated_meta,
+            )
+            return {"version": new_version, **payload}
 
     def cast_skill(
         self,
@@ -394,12 +555,6 @@ class CombatMixin:
                 owned = "、".join(s.name for s in player.skills) or "无"
                 raise ValueError(f"你尚未习得技能「{skill_ref}」（当前已习得：{owned}）")
 
-            mp_cost = int(skill.mp_cost)
-            if player.mp < mp_cost:
-                raise ValueError(
-                    f"魔力不足！释放【{skill.name}】需要 {mp_cost} MP，当前仅剩 {player.mp} MP"
-                )
-
             evt = current_node.active_event
             in_combat = (
                 evt is not None
@@ -407,139 +562,222 @@ class CombatMixin:
                 and not current_node.event_resolved
             )
 
-            # 1. 自身技能（heal / buff）：战斗内外皆可用
-            if skill.target_type == "self":
-                node_enemy_map: dict[str, Entity] = {}
-                alive_before: list[Entity] = []
-                if in_combat:
-                    for eid in current_node.enemy_ids:
-                        ent = self.store.get_entity(eid)
-                        if ent is not None:
-                            node_enemy_map[eid] = ent
-                    alive_before = [e for e in node_enemy_map.values() if e.is_alive]
-
-                player.mp = max(0, player.mp - mp_cost)
-                attr_name = skill.attr_name
-                stat_val = getattr(player.get_effective_attributes(), attr_name)
-                roll_res = self._roll_check(
-                    stat_val,
-                    extra_dice=player.extra_dice,
-                    difficulty=current_node.difficulty if in_combat else 0,
+            if in_combat and skill.current_cooldown > 0:
+                raise ValueError(
+                    f"【{skill.name}】冷却中（剩余 {skill.current_cooldown} 回合），请切换其他技能触发连携或使用普通行动"
                 )
-                outcome = roll_res["outcome"]
 
+            is_echo_ready = bool(
+                in_combat
+                and skill.synergy_role == "echo"
+                and player.last_skill_id
+                and player.last_skill_id != skill.skill_id
+            )
+            mp_cost = max(2, int(skill.mp_cost) // 2) if is_echo_ready else int(skill.mp_cost)
+            if player.mp < mp_cost:
+                raise ValueError(
+                    f"魔力不足！释放【{skill.name}】需要 {mp_cost} MP，当前仅剩 {player.mp} MP"
+                )
+
+            # 1. 自身技能（heal / buff）：战斗内外皆可用（战斗中严格遵守敏捷先攻顺序）
+            if skill.target_type == "self":
+                node_enemy_map = self._load_node_enemies(current_node) if in_combat else {}
+                alive_before = [e for e in node_enemy_map.values() if e.is_alive]
+
+                newly_applied_player_statuses: set[str] = set()
+                newly_applied_enemy_statuses: dict[str, set[str]] = {}
+                enemy_turns: list[dict[str, Any]] = []
+                initiative_order: list[str] = []
+                faster_enemies: list[Entity] = []
+                slower_enemies: list[Entity] = []
+
+                if in_combat and alive_before:
+                    faster_enemies, slower_enemies, initiative_order = self._split_initiative(
+                        player, alive_before
+                    )
+                    enemy_turns.extend(
+                        self._run_enemy_phase(
+                            faster_enemies,
+                            player,
+                            current_node.difficulty,
+                            newly_applied_player_statuses=newly_applied_player_statuses,
+                            newly_applied_enemy_statuses=newly_applied_enemy_statuses,
+                        )
+                    )
+
+                attr_name = skill.attr_name
                 healed_hp = 0
                 cleansed_status: str | None = None
                 applied_effect: dict[str, Any] | None = None
-                newly_applied_player_statuses: set[str] = set()
+                synergy_triggered: dict[str, Any] | None = None
+                roll_payload: dict[str, Any] | None = None
+                spent_mp = 0
+                player_acted = False
 
-                is_success = outcome in (
-                    CheckOutcome.CRITICAL_SUCCESS,
-                    CheckOutcome.SUCCESS,
-                    CheckOutcome.HARD_SUCCESS,
-                )
+                if player.is_alive:
+                    player_acted = True
+                    spent_mp = mp_cost
+                    player.mp = max(0, player.mp - spent_mp)
 
-                if skill.effect_type == "heal" or skill.heal_amount > 0:
-                    base_heal = max(10, skill.heal_amount) + stat_val // 5
-                    if outcome == CheckOutcome.CRITICAL_SUCCESS:
-                        healed_hp = min(player.max_hp - player.hp, int(base_heal * 1.5))
-                    elif outcome in (CheckOutcome.SUCCESS, CheckOutcome.HARD_SUCCESS):
-                        healed_hp = min(player.max_hp - player.hp, base_heal)
-                    elif outcome == CheckOutcome.FAILURE:
-                        healed_hp = min(player.max_hp - player.hp, base_heal // 2)
-                    if healed_hp > 0:
-                        player.hp += healed_hp
-                    if is_success:
-                        neg_idx = next(
-                            (
-                                idx
-                                for idx, ef in enumerate(player.status_effects)
-                                if any(v < 0 for v in ef.modifier.values())
-                            ),
-                            None,
-                        )
-                        if neg_idx is not None:
-                            cleansed_status = player.status_effects.pop(neg_idx).name
-
-                if is_success and skill.status_modifier:
-                    st_name = skill.status_name or skill.name
-                    dur = skill.status_duration + (1 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0)
-                    st = StatusEffect(
-                        name=st_name,
-                        modifier=dict(skill.status_modifier),
-                        duration=dur,
+                    # 共鸣续航联动：上一回合用过其他技能 或 自身已有正面增益时触发【共鸣增幅】
+                    has_pos_buff = any(
+                        any(v > 0 for v in ef.modifier.values()) for ef in player.status_effects
                     )
-                    self._apply_status_effect(player, st)
-                    newly_applied_player_statuses.add(st_name)
-                    applied_effect = {
-                        "target_id": player.entity_id,
-                        "target_name": player.name,
-                        "name": st_name,
-                        "modifier": st.modifier,
-                        "duration": dur,
+                    if in_combat and skill.synergy_role == "sustain" and (
+                        has_pos_buff or (player.last_skill_id and player.last_skill_id != skill.skill_id)
+                    ):
+                        mp_refund = min(player.max_mp - player.mp, 6)
+                        player.mp += mp_refund
+                        for ef in player.status_effects:
+                            if any(v > 0 for v in ef.modifier.values()):
+                                ef.duration = min(6, ef.duration + 1)
+                        synergy_triggered = {
+                            "role": "sustain",
+                            "label": "共鸣增幅",
+                            "mp_refund": mp_refund,
+                            "detail": f"额外恢复 +{mp_refund} MP 并延长已有正面增益 1 回合",
+                        }
+                    stat_val = getattr(player.get_effective_attributes(), attr_name)
+                    roll_res = self._roll_check(
+                        stat_val,
+                        extra_dice=player.extra_dice,
+                        difficulty=current_node.difficulty if in_combat else 0,
+                    )
+                    outcome = roll_res["outcome"]
+                    roll_payload = {
+                        **roll_res,
+                        "actor_name": f"{player.name}({skill.name})",
+                        "attr_name": attr_name,
+                        "outcome": outcome.value,
                     }
 
-                enemy_turns: list[dict[str, Any]] = []
-                victory_now = False
-                if in_combat and alive_before:
-                    enemy_turns = self._run_enemy_phase(
-                        alive_before, player, current_node.difficulty
+                    is_success = outcome in (
+                        CheckOutcome.CRITICAL_SUCCESS,
+                        CheckOutcome.SUCCESS,
+                        CheckOutcome.HARD_SUCCESS,
                     )
+
+                    if skill.effect_type == "heal" or skill.heal_amount > 0:
+                        base_heal = max(10, skill.heal_amount) + stat_val // 5
+                        if outcome == CheckOutcome.CRITICAL_SUCCESS:
+                            healed_hp = min(player.max_hp - player.hp, int(base_heal * 1.5))
+                        elif outcome in (CheckOutcome.SUCCESS, CheckOutcome.HARD_SUCCESS):
+                            healed_hp = min(player.max_hp - player.hp, base_heal)
+                        elif outcome == CheckOutcome.FAILURE:
+                            healed_hp = min(player.max_hp - player.hp, base_heal // 2)
+                        if healed_hp > 0:
+                            player.hp += healed_hp
+                        if is_success:
+                            cleansed_status = self._cleanse_first_negative_status(player)
+
+                    if is_success and skill.status_modifier:
+                        st_name = skill.status_name or skill.name
+                        dur = skill.status_duration + (
+                            1 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0
+                        )
+                        st = StatusEffect(
+                            name=st_name,
+                            modifier=dict(skill.status_modifier),
+                            duration=dur,
+                        )
+                        self._apply_status_effect(player, st)
+                        newly_applied_player_statuses.add(st_name)
+                        applied_effect = {
+                            "target_id": player.entity_id,
+                            "target_name": player.name,
+                            "name": st_name,
+                            "modifier": st.modifier,
+                            "duration": dur,
+                        }
+
+                newly_killed: list[Entity] = []
+                dropped_loot: list[dict] = []
+                loot_error: str | None = None
+                learned_skill: dict | None = None
+                pending_skill: dict | None = None
+                victory_now = False
+
+                if in_combat and alive_before and evt is not None:
+                    if player.is_alive:
+                        enemy_turns.extend(
+                            self._run_enemy_phase(
+                                slower_enemies,
+                                player,
+                                current_node.difficulty,
+                                newly_applied_player_statuses=newly_applied_player_statuses,
+                                newly_applied_enemy_statuses=newly_applied_enemy_statuses,
+                            )
+                        )
                     self._tick_status_effects(player, skip_names=newly_applied_player_statuses)
                     for en in node_enemy_map.values():
-                        self._tick_status_effects(en)
-                    if all(not e.is_alive for e in node_enemy_map.values()):
-                        assert evt is not None
-                        evt.resolved = True
-                        current_node.active_event = evt
-                        current_node.event_resolved = True
-                        if current_node.is_boss_node and player.is_alive:
-                            victory_now = True
+                        self._tick_status_effects(
+                            en, skip_names=newly_applied_enemy_statuses.get(en.entity_id)
+                        )
+                    if player_acted:
+                        skill.current_cooldown = skill.cooldown
+                        player.last_skill_id = skill.skill_id
+                    self._tick_skill_cooldowns(player, skip_skill_id=skill.skill_id if player_acted else None)
+                    player.combat_item_used_this_turn = False
+                    (
+                        newly_killed,
+                        dropped_loot,
+                        loot_error,
+                        learned_skill,
+                        pending_skill,
+                        victory_now,
+                    ) = self._settle_combat_kills_and_victory(
+                        world=world,
+                        current_node=current_node,
+                        evt=evt,
+                        player=player,
+                        alive_before=alive_before,
+                        node_enemy_map=node_enemy_map,
+                        kill_context_prefix=f"玩家在【{current_node.node_name}】释放【{skill.name}】期间",
+                    )
 
-                updated_meta = dict(world.get("meta") or {})
-                if not player.is_alive:
-                    updated_meta["game_status"] = "defeat"
-                elif victory_now:
-                    updated_meta["game_status"] = "victory"
-
+                updated_meta = self._build_updated_meta(world, player, victory_now)
                 new_version = world["version"] + 1
                 payload: dict[str, Any] = {
                     "action": "cast_skill",
                     "skill_id": skill.skill_id,
                     "skill_name": skill.name,
                     "attr_name": attr_name,
-                    "mp_cost": mp_cost,
-                    "roll_result": {
-                        **roll_res,
-                        "actor_name": f"{player.name}({skill.name})",
-                        "attr_name": attr_name,
-                        "outcome": outcome.value,
-                    },
+                    "mp_cost": spent_mp,
+                    "initiative_order": initiative_order,
+                    "player_acted": player_acted,
                     "healed_hp": healed_hp,
                     "cleansed_status": cleansed_status,
                     "applied_effect": applied_effect,
+                    "synergy_triggered": synergy_triggered,
                     "enemy_turns": enemy_turns,
+                    "dropped_loot": dropped_loot,
+                    "loot_error": loot_error,
+                    "learned_skill": learned_skill,
+                    "pending_skill": pending_skill,
                     "player_hp": player.hp,
                     "player_mp": player.mp,
                     "player_is_alive": player.is_alive,
+                    "combat_ended": bool(current_node.event_resolved) if in_combat else False,
                     "victory": victory_now,
                 }
+                if roll_payload is not None:
+                    payload["roll_result"] = roll_payload
+
                 events_to_append: list[tuple[int, str, dict[str, Any]]] = [
                     (new_version, "cast_skill", payload)
                 ]
-                if victory_now:
+                for dead_enemy in newly_killed:
                     new_version += 1
                     events_to_append.append(
                         (
                             new_version,
-                            "game_victory",
-                            {
-                                "player_id": player.entity_id,
-                                "boss_node_id": current_node.node_id,
-                                "goal": updated_meta.get("goal", ""),
-                            },
+                            "entity_died",
+                            {"entity_id": dead_enemy.entity_id, "killed_by": player.entity_id},
                         )
                     )
+                new_version = self._append_victory_event(
+                    events_to_append, new_version, victory_now, player, current_node, updated_meta
+                )
                 self.store.commit_turn(
                     version=new_version,
                     action_count=world["action_count"],
@@ -556,254 +794,308 @@ class CombatMixin:
             if not in_combat or evt is None:
                 raise ValueError(f"当前没有进行中的战斗，无法对敌人释放【{skill.name}】")
 
-            node_enemy_map = {}
-            for eid in current_node.enemy_ids:
-                ent = self.store.get_entity(eid)
-                if ent is not None:
-                    node_enemy_map[eid] = ent
+            node_enemy_map = self._load_node_enemies(current_node)
             alive_before = [e for e in node_enemy_map.values() if e.is_alive]
             if not alive_before:
                 raise ValueError("当前节点没有存活的敌人")
 
-            defender = (
-                node_enemy_map.get(target_id)
-                if target_id and target_id in node_enemy_map
-                else alive_before[0]
-            )
-            if defender is None or not defender.is_alive:
-                raise ValueError("目标敌人不存在或已死亡")
+            if target_id:
+                defender = node_enemy_map.get(target_id) or next(
+                    (e for e in node_enemy_map.values() if e.name == target_id),
+                    None,
+                )
+                if defender is None:
+                    raise ValueError(f"目标敌人「{target_id}」不在当前节点中")
+            else:
+                defender = alive_before[0]
+            if not defender.is_alive:
+                raise ValueError(f"{defender.name}已死亡，无法再次作为技能目标")
 
-            player_dex = player.get_effective_attributes().dexterity
-            faster_enemies = [
-                e for e in alive_before if e.get_effective_attributes().dexterity > player_dex
-            ]
-            slower_enemies = [
-                e for e in alive_before if e.get_effective_attributes().dexterity <= player_dex
-            ]
-            initiative_order = (
-                [
-                    e.name
-                    for e in sorted(
-                        faster_enemies,
-                        key=lambda x: x.get_effective_attributes().dexterity,
-                        reverse=True,
-                    )
-                ]
-                + [player.name]
-                + [
-                    e.name
-                    for e in sorted(
-                        slower_enemies,
-                        key=lambda x: x.get_effective_attributes().dexterity,
-                        reverse=True,
-                    )
-                ]
+            return self._resolve_combat_exchange(
+                world=world,
+                current_node=current_node,
+                evt=evt,
+                attacker=player,
+                defender=defender,
+                node_enemy_map=node_enemy_map,
+                attr_name=skill.attr_name,
+                skill=skill,
+                mp_cost=mp_cost,
             )
 
-            pre_enemy_turns = self._run_enemy_phase(faster_enemies, player, current_node.difficulty)
+    def _resolve_combat_exchange(
+        self,
+        *,
+        world: dict[str, Any],
+        current_node: MapNode,
+        evt: NodeEvent,
+        attacker: Entity,
+        defender: Entity,
+        node_enemy_map: dict[str, Entity],
+        attr_name: str,
+        skill: Skill | None = None,
+        mp_cost: int = 0,
+    ) -> dict[str, Any]:
+        """统一裁决「普通攻击 / 敌方目标技能」的完整回合：先攻、玩家行动、敌人反击、状态结算、掉落与通关"""
+        alive_before = [e for e in node_enemy_map.values() if e.is_alive]
+        faster_enemies, slower_enemies, initiative_order = self._split_initiative(
+            attacker, alive_before
+        )
 
-            serializable_roll: dict[str, Any] | None = None
-            damage = 0
-            backlash_damage = 0
-            applied_debuff: dict[str, Any] | None = None
-            newly_applied_enemy_statuses: dict[str, set[str]] = {}
-            player_acted = False
-            spent_mp = 0
+        newly_applied_player_statuses: set[str] = set()
+        newly_applied_enemy_statuses: dict[str, set[str]] = {}
+        pre_enemy_turns = self._run_enemy_phase(
+            faster_enemies,
+            attacker,
+            current_node.difficulty,
+            newly_applied_player_statuses=newly_applied_player_statuses,
+            newly_applied_enemy_statuses=newly_applied_enemy_statuses,
+        )
 
-            if player.is_alive and defender.is_alive:
-                player_acted = True
-                spent_mp = mp_cost
-                player.mp = max(0, player.mp - spent_mp)
-                attr_name = skill.attr_name
-                atk_stat = getattr(player.get_effective_attributes(), attr_name)
-                def_eff = defender.get_effective_attributes()
-                evasion_mod = (
-                    0
-                    if skill.pierce_tolerance
-                    else self._compute_evasion_modifier(player, defender)
-                )
-                eff_diff = max(0, current_node.difficulty + evasion_mod)
-                skill_roll = self._roll_check(
-                    atk_stat,
-                    extra_dice=player.extra_dice,
-                    difficulty=eff_diff,
-                )
-                outcome = skill_roll["outcome"]
-                serializable_roll = {
-                    **skill_roll,
-                    "actor_name": f"{player.name}({skill.name})",
-                    "attr_name": attr_name,
-                    "outcome": outcome.value,
-                }
+        # 若原定目标在先攻反噬中自尽，自动转火场上其余存活敌人，避免白白跳过玩家回合
+        if attacker.is_alive and not defender.is_alive:
+            next_target = next((e for e in alive_before if e.is_alive), None)
+            if next_target is not None:
+                defender = next_target
 
-                resist = def_eff.will // 5 if skill.pierce_tolerance else def_eff.tolerance // 4
-                base_damage = max(8, atk_stat // 2 - resist + int(skill.damage_bonus))
+        serializable_roll: dict[str, Any] | None = None
+        damage = 0
+        backlash_damage = 0
+        spent_mp = 0
+        applied_debuff: dict[str, Any] | None = None
+        synergy_triggered: dict[str, Any] | None = None
+        player_acted = False
 
-                if outcome == CheckOutcome.CRITICAL_SUCCESS:
-                    damage = base_damage + 10
-                elif outcome == CheckOutcome.SUCCESS:
-                    damage = base_damage
-                elif outcome == CheckOutcome.HARD_SUCCESS:
-                    damage = max(1, base_damage - 4)
-                elif outcome == CheckOutcome.CRITICAL_FAILURE:
-                    backlash_damage = 5
-                    player.hp = max(0, player.hp - backlash_damage)
-                    if player.hp == 0:
-                        player.is_alive = False
+        if attacker.is_alive and defender.is_alive:
+            player_acted = True
+            spent_mp = mp_cost
+            if spent_mp > 0:
+                attacker.mp = max(0, attacker.mp - spent_mp)
+            atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
+            def_eff = defender.get_effective_attributes()
 
-                if damage > 0:
-                    defender.hp = max(0, defender.hp - damage)
-                    if defender.hp == 0:
-                        defender.is_alive = False
-
-                if (
-                    outcome
-                    in (
-                        CheckOutcome.CRITICAL_SUCCESS,
-                        CheckOutcome.SUCCESS,
-                        CheckOutcome.HARD_SUCCESS,
-                    )
-                    and defender.is_alive
-                    and skill.status_modifier
+            # 计算技能联动增益（引爆终结 detonate / 连携追击 echo）
+            synergy_dmg_mult = 1.0
+            synergy_diff_bonus = 0
+            if skill is not None:
+                neg_effects = [
+                    ef for ef in defender.status_effects if any(v < 0 for v in ef.modifier.values())
+                ]
+                if skill.synergy_role == "detonate" and len(neg_effects) >= 1:
+                    synergy_dmg_mult = 1.5 + 0.2 * (len(neg_effects) - 1)
+                    synergy_diff_bonus = -8
+                    mp_refund = min(attacker.max_mp - attacker.mp, 4)
+                    attacker.mp += mp_refund
+                    synergy_triggered = {
+                        "role": "detonate",
+                        "label": f"连携引爆 ×{synergy_dmg_mult:.1f}",
+                        "mp_refund": mp_refund,
+                        "detail": f"引爆目标 {len(neg_effects)} 个减益印记，伤害×{synergy_dmg_mult:.1f}、难度-8、返还 {mp_refund} MP",
+                    }
+                elif (
+                    skill.synergy_role == "echo"
+                    and attacker.last_skill_id
+                    and attacker.last_skill_id != skill.skill_id
                 ):
-                    st_name = skill.status_name or skill.name
-                    dur = skill.status_duration + (1 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0)
-                    st = StatusEffect(
-                        name=st_name,
-                        modifier=dict(skill.status_modifier),
-                        duration=dur,
-                    )
-                    self._apply_status_effect(defender, st)
-                    newly_applied_enemy_statuses.setdefault(defender.entity_id, set()).add(st.name)
-                    applied_debuff = {
-                        "target_id": defender.entity_id,
-                        "target_name": defender.name,
-                        "name": st.name,
-                        "modifier": st.modifier,
-                        "duration": dur,
+                    synergy_dmg_mult = 1.35
+                    # 刷新其他技能 1 回合冷却，让多技能轮转丝滑连招
+                    for other_sk in attacker.skills:
+                        if other_sk.skill_id != skill.skill_id and other_sk.current_cooldown > 0:
+                            other_sk.current_cooldown = max(0, other_sk.current_cooldown - 1)
+                    synergy_triggered = {
+                        "role": "echo",
+                        "label": "连携追击 ×1.35",
+                        "mp_refund": 0,
+                        "detail": "承接上回合技能：耗蓝减半、伤害+35%、其他技能冷却-1",
                     }
 
-            post_enemy_turns = (
-                self._run_enemy_phase(slower_enemies, player, current_node.difficulty)
-                if player.is_alive
-                else []
+            pierce = skill.pierce_tolerance if skill is not None else (attr_name == "intelligence")
+            evasion_mod = 0 if pierce else self._compute_evasion_modifier(attacker, defender)
+            eff_diff = max(0, current_node.difficulty + evasion_mod + synergy_diff_bonus)
+            roll_res = self._roll_check(
+                atk_stat,
+                extra_dice=attacker.extra_dice,
+                difficulty=eff_diff,
             )
-            enemy_turns = pre_enemy_turns + post_enemy_turns
-
-            self._tick_status_effects(player)
-            for en in node_enemy_map.values():
-                self._tick_status_effects(
-                    en, skip_names=newly_applied_enemy_statuses.get(en.entity_id)
-                )
-
-            newly_killed = [e for e in alive_before if not e.is_alive]
-            dropped_loot: list[dict] = []
-            loot_error: str | None = None
-            learned_skill: dict | None = None
-            pending_skill: dict | None = None
-
-            if newly_killed and player.is_player:
-                fortune_val = player.get_effective_attributes().fortune
-                killed_names = "、".join(e.name for e in newly_killed)
-                context_desc = f"玩家在【{current_node.node_name}】用【{skill.name}】击败了敌人「{killed_names}」"
-                loot_items, loot_error = self._safe_generate_loot(
-                    world=world,
-                    fortune_value=fortune_val,
-                    count=2 * len(newly_killed),
-                    context=context_desc,
-                )
-                if loot_items:
-                    player.inventory.pending_loot.extend(loot_items)
-                    dropped_loot = [i.model_dump(mode="json") for i in loot_items]
-
-            all_dead = all(not e.is_alive for e in node_enemy_map.values())
-            victory_now = False
-            if all_dead and not current_node.event_resolved:
-                evt.resolved = True
-                current_node.active_event = evt
-                current_node.event_resolved = True
-                if current_node.is_boss_node and player.is_alive:
-                    victory_now = True
-                elif newly_killed and player.is_alive:
-                    learned_skill, pending_skill = self._maybe_grant_combat_skill(
-                        player=player,
-                        world_meta=world.get("meta") or {},
-                        node_name=current_node.node_name,
-                        killed_names="、".join(e.name for e in newly_killed),
-                    )
-
-            updated_meta = dict(world.get("meta") or {})
-            if not player.is_alive:
-                updated_meta["game_status"] = "defeat"
-            elif victory_now:
-                updated_meta["game_status"] = "victory"
-
-            new_version = world["version"] + 1
-            event_payload: dict[str, Any] = {
-                "action": "cast_skill",
-                "skill_id": skill.skill_id,
-                "skill_name": skill.name,
-                "attacker_id": player.entity_id,
-                "defender_id": defender.entity_id,
-                "defender_name": defender.name,
-                "attr_name": skill.attr_name,
-                "mp_cost": spent_mp,
-                "initiative_order": initiative_order,
-                "player_acted": player_acted,
-                "damage": damage,
-                "backlash_damage": backlash_damage,
-                "applied_effect": applied_debuff,
-                "enemy_turns": enemy_turns,
-                "dropped_loot": dropped_loot,
-                "loot_error": loot_error,
-                "learned_skill": learned_skill,
-                "pending_skill": pending_skill,
-                "attacker_hp": player.hp,
-                "attacker_mp": player.mp,
-                "attacker_is_alive": player.is_alive,
-                "defender_hp": defender.hp,
-                "defender_is_alive": defender.is_alive,
-                "combat_ended": current_node.event_resolved,
-                "victory": victory_now,
+            outcome = roll_res["outcome"]
+            serializable_roll = {
+                **roll_res,
+                "actor_name": f"{attacker.name}({skill.name})" if skill is not None else attacker.name,
+                "attr_name": attr_name,
+                "outcome": outcome.value,
             }
-            if serializable_roll is not None:
-                event_payload["attack_result"] = serializable_roll
 
-            events_to_append = [(new_version, "cast_skill", event_payload)]
-            for dead_enemy in newly_killed:
-                new_version += 1
-                events_to_append.append(
-                    (
-                        new_version,
-                        "entity_died",
-                        {"entity_id": dead_enemy.entity_id, "killed_by": player.entity_id},
-                    )
-                )
-            if victory_now:
-                new_version += 1
-                events_to_append.append(
-                    (
-                        new_version,
-                        "game_victory",
-                        {
-                            "player_id": player.entity_id,
-                            "boss_node_id": current_node.node_id,
-                            "goal": updated_meta.get("goal", ""),
-                        },
-                    )
-                )
+            if skill is not None:
+                resist = def_eff.will // 5 if pierce else def_eff.tolerance // 4
+                base_damage = max(8, atk_stat // 2 - resist + int(skill.damage_bonus))
+                hard_success_penalty = 4
+            elif attr_name == "intelligence":
+                base_damage = max(10, atk_stat // 2 - def_eff.will // 5 + 4)
+                hard_success_penalty = 5
+            else:
+                base_damage = max(8, atk_stat // 2 - def_eff.tolerance // 4)
+                hard_success_penalty = 5
 
-            self.store.commit_turn(
-                version=new_version,
-                action_count=world["action_count"],
-                current_node_id=world["current_node_id"],
-                expected_version=world["version"],
-                entities=[player, *node_enemy_map.values()],
-                nodes=[current_node],
-                events=events_to_append,
-                meta=updated_meta,
+            if outcome == CheckOutcome.CRITICAL_SUCCESS:
+                damage = base_damage + 10
+            elif outcome == CheckOutcome.SUCCESS:
+                damage = base_damage
+            elif outcome == CheckOutcome.HARD_SUCCESS:
+                damage = max(1, base_damage - hard_success_penalty)
+            elif outcome == CheckOutcome.CRITICAL_FAILURE:
+                backlash_damage = 5
+                attacker.hp = max(0, attacker.hp - backlash_damage)
+                if attacker.hp == 0:
+                    attacker.is_alive = False
+
+            if damage > 0 and synergy_dmg_mult > 1.0:
+                damage = int(round(damage * synergy_dmg_mult))
+
+            if damage > 0:
+                defender.hp = max(0, defender.hp - damage)
+                if defender.hp == 0:
+                    defender.is_alive = False
+
+            if (
+                skill is not None
+                and outcome
+                in (
+                    CheckOutcome.CRITICAL_SUCCESS,
+                    CheckOutcome.SUCCESS,
+                    CheckOutcome.HARD_SUCCESS,
+                )
+                and defender.is_alive
+                and skill.status_modifier
+            ):
+                st_name = skill.status_name or skill.name
+                dur = skill.status_duration + (
+                    1 if outcome == CheckOutcome.CRITICAL_SUCCESS else 0
+                )
+                st = StatusEffect(
+                    name=st_name,
+                    modifier=dict(skill.status_modifier),
+                    duration=dur,
+                )
+                self._apply_status_effect(defender, st)
+                newly_applied_enemy_statuses.setdefault(defender.entity_id, set()).add(st.name)
+                applied_debuff = {
+                    "target_id": defender.entity_id,
+                    "target_name": defender.name,
+                    "name": st.name,
+                    "modifier": st.modifier,
+                    "duration": dur,
+                }
+
+        post_enemy_turns = (
+            self._run_enemy_phase(
+                slower_enemies,
+                attacker,
+                current_node.difficulty,
+                newly_applied_player_statuses=newly_applied_player_statuses,
+                newly_applied_enemy_statuses=newly_applied_enemy_statuses,
             )
-            return {"version": new_version, **event_payload}
+            if attacker.is_alive
+            else []
+        )
+        enemy_turns = pre_enemy_turns + post_enemy_turns
+
+        self._tick_status_effects(attacker, skip_names=newly_applied_player_statuses)
+        for en in node_enemy_map.values():
+            self._tick_status_effects(
+                en, skip_names=newly_applied_enemy_statuses.get(en.entity_id)
+            )
+        if skill is not None and player_acted:
+            skill.current_cooldown = skill.cooldown
+            attacker.last_skill_id = skill.skill_id
+        self._tick_skill_cooldowns(
+            attacker, skip_skill_id=skill.skill_id if (skill is not None and player_acted) else None
+        )
+        attacker.combat_item_used_this_turn = False
+
+        kill_prefix = (
+            f"玩家在【{current_node.node_name}】用【{skill.name}】"
+            if skill is not None
+            else f"玩家在【{current_node.node_name}】"
+        )
+        (
+            newly_killed,
+            dropped_loot,
+            loot_error,
+            learned_skill,
+            pending_skill,
+            victory_now,
+        ) = self._settle_combat_kills_and_victory(
+            world=world,
+            current_node=current_node,
+            evt=evt,
+            player=attacker,
+            alive_before=alive_before,
+            node_enemy_map=node_enemy_map,
+            kill_context_prefix=kill_prefix,
+        )
+
+        updated_meta = self._build_updated_meta(world, attacker, victory_now)
+        new_version = world["version"] + 1
+        event_payload: dict[str, Any] = {
+            "attacker_id": attacker.entity_id,
+            "defender_id": defender.entity_id,
+            "defender_name": defender.name,
+            "attr_name": attr_name,
+            "mp_cost": spent_mp,
+            "initiative_order": initiative_order,
+            "player_acted": player_acted,
+            "damage": damage,
+            "backlash_damage": backlash_damage,
+            "enemy_turns": enemy_turns,
+            "dropped_loot": dropped_loot,
+            "loot_error": loot_error,
+            "learned_skill": learned_skill,
+            "pending_skill": pending_skill,
+            "attacker_hp": attacker.hp,
+            "attacker_mp": attacker.mp,
+            "attacker_is_alive": attacker.is_alive,
+            "defender_hp": defender.hp,
+            "defender_is_alive": defender.is_alive,
+            "combat_ended": current_node.event_resolved,
+            "victory": victory_now,
+        }
+        if skill is not None:
+            event_payload["action"] = "cast_skill"
+            event_payload["skill_id"] = skill.skill_id
+            event_payload["skill_name"] = skill.name
+            event_payload["applied_effect"] = applied_debuff
+            event_payload["synergy_triggered"] = synergy_triggered
+        if serializable_roll is not None:
+            event_payload["attack_result"] = serializable_roll
+
+        event_type = "cast_skill" if skill is not None else "attack"
+        events_to_append: list[tuple[int, str, dict[str, Any]]] = [
+            (new_version, event_type, event_payload)
+        ]
+        for dead_enemy in newly_killed:
+            new_version += 1
+            events_to_append.append(
+                (
+                    new_version,
+                    "entity_died",
+                    {"entity_id": dead_enemy.entity_id, "killed_by": attacker.entity_id},
+                )
+            )
+        new_version = self._append_victory_event(
+            events_to_append, new_version, victory_now, attacker, current_node, updated_meta
+        )
+
+        self.store.commit_turn(
+            version=new_version,
+            action_count=world["action_count"],
+            current_node_id=world["current_node_id"],
+            expected_version=world["version"],
+            entities=[attacker, *node_enemy_map.values()],
+            nodes=[current_node],
+            events=events_to_append,
+            meta=updated_meta,
+        )
+        return {"version": new_version, **event_payload}
 
     def attack(
         self,
@@ -840,7 +1132,8 @@ class CombatMixin:
             raise ValueError("攻击者或当前节点不存在")
         self._ensure_game_active(world, attacker)
 
-        if attr_name == "intelligence" and attacker.mp < SPELL_MP_COST:
+        mp_cost = SPELL_MP_COST if attr_name == "intelligence" else 0
+        if mp_cost > 0 and attacker.mp < mp_cost:
             raise ValueError(
                 f"魔力不足（施放智力/法术攻击需要 {SPELL_MP_COST} MP，当前仅剩 {attacker.mp} MP）"
             )
@@ -851,219 +1144,21 @@ class CombatMixin:
         if defender_id not in current_node.enemy_ids:
             raise ValueError(f"目标敌人不在当前节点【{current_node.node_name}】中，无法攻击")
 
-        node_enemy_map: dict[str, Entity] = {}
-        for eid in current_node.enemy_ids:
-            ent = self.store.get_entity(eid)
-            if ent is not None:
-                node_enemy_map[eid] = ent
-
+        node_enemy_map = self._load_node_enemies(current_node)
         defender = node_enemy_map.get(defender_id)
         if defender is None:
             raise ValueError("目标敌人不存在")
-
-        if not attacker.is_alive:
-            raise ValueError(f"{attacker.name}已死亡，无法攻击")
         if not defender.is_alive:
             raise ValueError(f"{defender.name}已死亡，无法再次攻击")
 
-        alive_before = [e for e in node_enemy_map.values() if e.is_alive]
-        player_dex = attacker.get_effective_attributes().dexterity
-
-        faster_enemies = [
-            e for e in alive_before if e.get_effective_attributes().dexterity > player_dex
-        ]
-        slower_enemies = [
-            e for e in alive_before if e.get_effective_attributes().dexterity <= player_dex
-        ]
-        initiative_order = (
-            [
-                e.name
-                for e in sorted(
-                    faster_enemies,
-                    key=lambda x: x.get_effective_attributes().dexterity,
-                    reverse=True,
-                )
-            ]
-            + [attacker.name]
-            + [
-                e.name
-                for e in sorted(
-                    slower_enemies,
-                    key=lambda x: x.get_effective_attributes().dexterity,
-                    reverse=True,
-                )
-            ]
+        return self._resolve_combat_exchange(
+            world=world,
+            current_node=current_node,
+            evt=evt,
+            attacker=attacker,
+            defender=defender,
+            node_enemy_map=node_enemy_map,
+            attr_name=attr_name,
+            skill=None,
+            mp_cost=mp_cost,
         )
-
-        pre_enemy_turns = self._run_enemy_phase(faster_enemies, attacker, current_node.difficulty)
-
-        serializable_roll: dict[str, Any] | None = None
-        damage = 0
-        backlash_damage = 0
-        mp_cost = 0
-        player_acted = False
-        if attacker.is_alive and defender.is_alive:
-            player_acted = True
-            if attr_name == "intelligence":
-                mp_cost = SPELL_MP_COST
-                attacker.mp = max(0, attacker.mp - mp_cost)
-            atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
-            def_eff = defender.get_effective_attributes()
-            evasion_mod = (
-                0
-                if attr_name == "intelligence"
-                else self._compute_evasion_modifier(attacker, defender)
-            )
-            eff_diff = max(0, current_node.difficulty + evasion_mod)
-            attack_result = self._roll_check(
-                atk_stat,
-                extra_dice=attacker.extra_dice,
-                difficulty=eff_diff,
-            )
-            outcome = attack_result["outcome"]
-            serializable_roll = {
-                **attack_result,
-                "actor_name": attacker.name,
-                "attr_name": attr_name,
-                "outcome": outcome.value,
-            }
-
-            if attr_name == "intelligence":
-                base_damage = max(10, atk_stat // 2 - def_eff.will // 5 + 4)
-            else:
-                base_damage = max(8, atk_stat // 2 - def_eff.tolerance // 4)
-
-            if outcome == CheckOutcome.CRITICAL_SUCCESS:
-                damage = base_damage + 10
-            elif outcome == CheckOutcome.SUCCESS:
-                damage = base_damage
-            elif outcome == CheckOutcome.HARD_SUCCESS:
-                damage = max(1, base_damage - 5)
-            elif outcome == CheckOutcome.CRITICAL_FAILURE:
-                backlash_damage = 5
-                attacker.hp = max(0, attacker.hp - backlash_damage)
-                if attacker.hp == 0:
-                    attacker.is_alive = False
-
-            if damage > 0:
-                defender.hp = max(0, defender.hp - damage)
-                if defender.hp == 0:
-                    defender.is_alive = False
-
-        post_enemy_turns = (
-            self._run_enemy_phase(slower_enemies, attacker, current_node.difficulty)
-            if attacker.is_alive
-            else []
-        )
-        enemy_turns = pre_enemy_turns + post_enemy_turns
-
-        self._tick_status_effects(attacker)
-        for en in node_enemy_map.values():
-            self._tick_status_effects(en)
-
-        newly_killed = [e for e in alive_before if not e.is_alive]
-        dropped_loot: list[dict] = []
-        loot_error: str | None = None
-        learned_skill: dict | None = None
-        pending_skill: dict | None = None
-
-        if newly_killed and attacker.is_player:
-            fortune_val = attacker.get_effective_attributes().fortune
-            killed_names = "、".join(e.name for e in newly_killed)
-            context_desc = f"玩家在【{current_node.node_name}】击败了敌人「{killed_names}」"
-            loot_items, loot_error = self._safe_generate_loot(
-                world=world,
-                fortune_value=fortune_val,
-                count=2 * len(newly_killed),
-                context=context_desc,
-            )
-            if loot_items:
-                attacker.inventory.pending_loot.extend(loot_items)
-                dropped_loot = [i.model_dump(mode="json") for i in loot_items]
-
-        all_dead = all(not e.is_alive for e in node_enemy_map.values())
-        victory_now = False
-        if all_dead and not current_node.event_resolved:
-            evt.resolved = True
-            current_node.active_event = evt
-            current_node.event_resolved = True
-            if current_node.is_boss_node and attacker.is_alive:
-                victory_now = True
-            elif newly_killed and attacker.is_player and attacker.is_alive:
-                learned_skill, pending_skill = self._maybe_grant_combat_skill(
-                    player=attacker,
-                    world_meta=world.get("meta") or {},
-                    node_name=current_node.node_name,
-                    killed_names="、".join(e.name for e in newly_killed),
-                )
-
-        updated_meta = dict(world.get("meta") or {})
-        if not attacker.is_alive:
-            updated_meta["game_status"] = "defeat"
-        elif victory_now:
-            updated_meta["game_status"] = "victory"
-
-        new_version = world["version"] + 1
-        event_payload: dict[str, Any] = {
-            "attacker_id": attacker.entity_id,
-            "defender_id": defender.entity_id,
-            "defender_name": defender.name,
-            "attr_name": attr_name,
-            "mp_cost": mp_cost,
-            "initiative_order": initiative_order,
-            "player_acted": player_acted,
-            "damage": damage,
-            "backlash_damage": backlash_damage,
-            "enemy_turns": enemy_turns,
-            "dropped_loot": dropped_loot,
-            "loot_error": loot_error,
-            "learned_skill": learned_skill,
-            "pending_skill": pending_skill,
-            "attacker_hp": attacker.hp,
-            "attacker_mp": attacker.mp,
-            "attacker_is_alive": attacker.is_alive,
-            "defender_hp": defender.hp,
-            "defender_is_alive": defender.is_alive,
-            "combat_ended": current_node.event_resolved,
-            "victory": victory_now,
-        }
-        if serializable_roll is not None:
-            event_payload["attack_result"] = serializable_roll
-
-        events_to_append: list[tuple[int, str, dict[str, Any]]] = [
-            (new_version, "attack", event_payload)
-        ]
-        for dead_enemy in newly_killed:
-            new_version += 1
-            events_to_append.append(
-                (
-                    new_version,
-                    "entity_died",
-                    {"entity_id": dead_enemy.entity_id, "killed_by": attacker.entity_id},
-                )
-            )
-        if victory_now:
-            new_version += 1
-            events_to_append.append(
-                (
-                    new_version,
-                    "game_victory",
-                    {
-                        "player_id": attacker.entity_id,
-                        "boss_node_id": current_node.node_id,
-                        "goal": updated_meta.get("goal", ""),
-                    },
-                )
-            )
-
-        self.store.commit_turn(
-            version=new_version,
-            action_count=world["action_count"],
-            current_node_id=world["current_node_id"],
-            expected_version=world["version"],
-            entities=[attacker, *node_enemy_map.values()],
-            nodes=[current_node],
-            events=events_to_append,
-            meta=updated_meta,
-        )
-        return {"version": new_version, **event_payload}

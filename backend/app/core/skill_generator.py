@@ -5,16 +5,14 @@ import uuid
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-from app.core.models import Skill
-
-
-VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+from app.core.llm_utils import parse_llm_json
+from app.core.models import Skill, VALID_ATTRS
 
 SKILL_GEN_SYSTEM_PROMPT = """你是一个 TRPG 技能设计师，负责根据【角色定位/世界观背景/领悟事件】为玩家设计 1 个独特且贴合语境的消耗魔力(MP)技能。
 只输出严格 JSON 对象（不要加 markdown 代码块）：
 
 {
-  "name": "2~6字中文技能名（具体利落，如“裂甲重劈”“扬尘袭目”“过载脉冲”“凝神愈伤”）",
+  "name": "2~6字中文技能名（可以中二点，如：“星爆气流斩”、“月牙天冲”、“必胜登龙斩”）",
   "description": "12~34字，说明动作画面与实际战术效果",
   "attr_name": "strength|dexterity|intelligence|fortune|will|tolerance",
   "mp_cost": 8~22 的整数,
@@ -24,8 +22,10 @@ SKILL_GEN_SYSTEM_PROMPT = """你是一个 TRPG 技能设计师，负责根据【
   "heal_amount": 0~28 的整数（仅 heal 技能有效，其他填 0）,
   "pierce_tolerance": true 或 false（法术/精神/脉冲类技能填 true，物理类填 false）,
   "status_name": "2~6字状态名或 null（如“破甲”“致盲”“动摇”“战意”）",
-  "status_modifier": {"属性名": 整数}（enemy 减益填 -15~-5 的负整数，self 增益填 5~14 的正整数，最多 2 条属性；无状态填 {}）,
-  "status_duration": 2~4 的整数
+  "status_modifier": {"属性名": 整数}（enemy 减益填 -30~-5 的负整数，self 增益填 5~30 的正整数，最多 3 条属性；无状态填 {}）,
+  "status_duration": 2~4 的整数,
+  "synergy_role": "setup | detonate | echo | sustain（setup=起手挂印, detonate=引爆带减益目标伤害×1.5并返蓝, echo=接在其他技能后耗蓝减半并减冷却, sustain=共鸣续航）",
+  "cooldown": 1 或 2（整数）
 }
 
 约束：
@@ -49,10 +49,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "破甲",
         "status_modifier": {"tolerance": -12},
         "status_duration": 3,
+        "synergy_role": "setup",
+        "cooldown": 1,
     },
     "dexterity": {
         "name": "疾影袭目",
-        "description": "借魔力加速突袭要害，造成伤害并削弱敌人敏捷与力量。",
+        "description": "借魔力加速突袭要害，造成伤害并削弱敌人敏捷与力量；接在任意其他技能后触发连携追击。",
         "attr_name": "dexterity",
         "mp_cost": 10,
         "target_type": "enemy",
@@ -63,10 +65,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "致盲",
         "status_modifier": {"dexterity": -12, "strength": -6},
         "status_duration": 3,
+        "synergy_role": "echo",
+        "cooldown": 1,
     },
     "intelligence": {
         "name": "秘法脉冲",
-        "description": "释放压缩的魔力冲击穿透护甲，并干扰敌人智力施法。",
+        "description": "释放压缩魔力冲击穿透护甲；攻击带负面状态的敌人时触发连携引爆，伤害×1.5并返还4MP。",
         "attr_name": "intelligence",
         "mp_cost": 12,
         "target_type": "enemy",
@@ -77,10 +81,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "干扰",
         "status_modifier": {"intelligence": -10},
         "status_duration": 2,
+        "synergy_role": "detonate",
+        "cooldown": 2,
     },
     "will": {
         "name": "凝神愈伤",
-        "description": "引导魔力稳固心神、回复生命并驱散一个负面状态。",
+        "description": "引导魔力稳固心神、回复生命并驱散负面状态；连携释放或已有增益时触发共鸣回蓝。",
         "attr_name": "will",
         "mp_cost": 14,
         "target_type": "self",
@@ -91,10 +97,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": None,
         "status_modifier": {},
         "status_duration": 2,
+        "synergy_role": "sustain",
+        "cooldown": 2,
     },
     "fortune": {
         "name": "厄运标记",
-        "description": "以魔力牵引变数击中破绽，削弱敌人运气与敏捷。",
+        "description": "以魔力牵引变数击中破绽，削弱敌人运气与敏捷，为后续引爆技能铺路。",
         "attr_name": "fortune",
         "mp_cost": 10,
         "target_type": "enemy",
@@ -105,10 +113,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "厄运",
         "status_modifier": {"fortune": -12, "dexterity": -6},
         "status_duration": 3,
+        "synergy_role": "setup",
+        "cooldown": 1,
     },
     "tolerance": {
         "name": "铁壁凝息",
-        "description": "以魔力强化体魄，短暂提升自身耐受与力量。",
+        "description": "强化体魄提升耐受与力量；接在任意其他技能后触发共鸣增幅，额外回蓝并延长增益。",
         "attr_name": "tolerance",
         "mp_cost": 10,
         "target_type": "self",
@@ -119,16 +129,10 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "铁壁",
         "status_modifier": {"tolerance": 12, "strength": 6},
         "status_duration": 3,
+        "synergy_role": "sustain",
+        "cooldown": 2,
     },
 }
-
-
-def _strip_code_fence(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
-    return text
 
 
 def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skill:
@@ -173,17 +177,17 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
     raw_mods = raw.get("status_modifier") if isinstance(raw.get("status_modifier"), dict) else {}
     clean_mods: dict[str, int] = {}
     for k, v in raw_mods.items():
-        if k not in VALID_ATTRS or len(clean_mods) >= 2:
+        if k not in VALID_ATTRS or len(clean_mods) >= 3:
             continue
         try:
             val = int(v)
         except (TypeError, ValueError):
             continue
         if target_type == "enemy":
-            mag = max(4, min(15, abs(val)))
+            mag = max(5, min(30, abs(val)))
             clean_mods[k] = -mag
         else:
-            mag = max(4, min(15, abs(val)))
+            mag = max(5, min(30, abs(val)))
             clean_mods[k] = mag
 
     # 若声明为 debuff_attack / buff 但未给合法修正，自动补齐一条合理修正
@@ -214,6 +218,20 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
     if not desc:
         desc = _FALLBACK_BY_ATTR.get(attr, _FALLBACK_BY_ATTR["strength"])["description"]
 
+    raw_role = str(raw.get("synergy_role") or "").strip()
+    if raw_role not in ("setup", "detonate", "echo", "sustain"):
+        if target_type == "self":
+            raw_role = "sustain"
+        elif effect_type == "damage":
+            raw_role = "detonate"
+        else:
+            raw_role = "setup"
+
+    try:
+        cooldown = max(1, min(2, int(raw.get("cooldown", 2 if raw_role in ("detonate", "sustain") else 1))))
+    except (TypeError, ValueError):
+        cooldown = 2 if raw_role in ("detonate", "sustain") else 1
+
     return Skill(
         skill_id=f"skill_{uuid.uuid4().hex[:8]}",
         name=name,
@@ -228,6 +246,8 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
         status_name=status_name,
         status_modifier=clean_mods,
         status_duration=status_duration,
+        synergy_role=raw_role,  # type: ignore[arg-type]
+        cooldown=cooldown,
     )
 
 
@@ -265,13 +285,11 @@ def generate_skill_via_llm(
         "existing_names": existing_names or [],
         "context": context,
     }
-    resp = llm.invoke(
+    resp = llm.bind(max_tokens=600).invoke(
         [
             SystemMessage(content=SKILL_GEN_SYSTEM_PROMPT),
             HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
         ]
     )
-    parsed = json.loads(_strip_code_fence(str(resp.content)))
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM 返回的技能格式不是 JSON 对象")
+    parsed = parse_llm_json(str(resp.content), error_context="LLM 返回的技能格式")
     return sanitize_skill(parsed, fallback_attr=preferred_attr)

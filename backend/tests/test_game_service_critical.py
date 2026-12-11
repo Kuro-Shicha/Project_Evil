@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app.agent import simple_graph
+from app.agent import graph
 from app.core.models import EventType, Item, NodeType
 from app.database.store import ConcurrencyError, GameStore
 from app.main import app
@@ -151,13 +151,13 @@ def test_ensure_initialized_does_not_silently_wipe_save_on_error(tmp_path: Path)
     svc.init_world(world_id="dark_forest", player_name="珍贵存档")
 
     with (
-        patch.object(simple_graph, "store", store),
-        patch.object(simple_graph, "service", svc),
+        patch.object(graph, "store", store),
+        patch.object(graph, "service", svc),
         patch.object(store, "get_world", side_effect=RuntimeError("瞬时磁盘错误")),
         patch.object(store, "reset") as mock_reset,
     ):
         with pytest.raises(RuntimeError, match="瞬时磁盘错误"):
-            simple_graph.ensure_initialized()
+            graph.ensure_initialized()
         mock_reset.assert_not_called()
 
     # 原存档完好无损

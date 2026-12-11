@@ -2,7 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.agent import simple_graph
+from app.agent import graph
 from app.api import chat as chat_api
 from app.database.store import GameStore
 from app.services.game_services import GameService
@@ -43,27 +43,30 @@ def test_plan_node_retries_invalid_json_and_falls_back_to_wait(tmp_path: Path):
         def __init__(self, responses: list[str]):
             self._responses = iter(responses)
 
+        def bind(self, **_kwargs):
+            return self
+
         def invoke(self, _messages):
             return SimpleNamespace(content=next(self._responses))
 
     # 1. 首次输出非法 JSON，重试返回合法动作
     llm_ok = _FakeLLMRepair(["not valid json", '{"type": "rest"}'])
     with (
-        patch.object(simple_graph, "store", store),
-        patch.object(simple_graph, "service", svc),
-        patch.object(simple_graph, "_get_llm", return_value=llm_ok),
+        patch.object(graph, "store", store),
+        patch.object(graph, "service", svc),
+        patch.object(graph, "_get_llm", return_value=llm_ok),
     ):
-        out = simple_graph.plan_node({"user_input": "休息一下"})
+        out = graph.plan_node({"user_input": "休息一下"})
     assert out["action"] == {"type": "rest"}
 
     # 2. 两次均非法（或不支持的动作类型）时安全降级为 wait，绝不崩溃
     llm_bad = _FakeLLMRepair(["{bad", '{"type": "fly_to_moon"}'])
     with (
-        patch.object(simple_graph, "store", store),
-        patch.object(simple_graph, "service", svc),
-        patch.object(simple_graph, "_get_llm", return_value=llm_bad),
+        patch.object(graph, "store", store),
+        patch.object(graph, "service", svc),
+        patch.object(graph, "_get_llm", return_value=llm_bad),
     ):
-        out2 = simple_graph.plan_node({"user_input": "随便看看"})
+        out2 = graph.plan_node({"user_input": "随便看看"})
     assert out2["action"] == {"type": "wait"}
 
 
@@ -72,7 +75,7 @@ def test_compact_snapshot_omits_all_nodes(tmp_path: Path):
     snap = svc.get_snapshot()
     assert "all_nodes" in snap
 
-    compact = simple_graph._compact_snapshot_for_narrator(snap)
+    compact = graph._compact_snapshot_for_narrator(snap)
     assert "all_nodes" not in compact
     assert compact["current_node"]["node_id"] == "node_1"
     assert compact["player"]["name"] == "无名旅者"
@@ -108,3 +111,118 @@ def test_stream_turn_persists_history_and_does_not_block_done_on_suggestions(tmp
     assert len(logs) == 2
     assert logs[0]["role"] == "player" and logs[0]["text"] == "发呆"
     assert logs[1]["role"] == "dm" and logs[1]["text"] == "壁炉火光摇曳。"
+
+
+def test_stream_turn_compact_log_streams_ai_and_persists_minimal_combat_record(tmp_path: Path):
+    store, svc = _make_env(tmp_path)
+
+    def _fake_combat_stream(_inputs, stream_mode="custom"):
+        yield {
+            "type": "turn_result",
+            "action": {"type": "attack", "attr_name": "strength"},
+            "rolls": [{"attr_name": "strength", "base_roll": 18, "final_value": 23, "outcome": "success"}],
+            "state_changes": [{"scope": "entity", "entity_id": "enemy_goblin", "entity_name": "哥布林", "field": "hp", "before": 30, "after": 12, "delta": -18}],
+            "result": {
+                "defender_id": "enemy_goblin",
+                "defender_name": "哥布林",
+                "attr_name": "strength",
+                "player_acted": True,
+                "damage": 18,
+                "attack_result": {"outcome": "success"},
+                "defender_is_alive": True,
+                "enemy_turns": [{"attacker_name": "哥布林", "damage": 7}],
+            },
+        }
+        yield {"type": "narrative_delta", "delta": "你挥剑劈开哥布林的盾牌，它踉跄反击。"}
+
+    with (
+        patch.object(chat_api, "store", store),
+        patch.object(chat_api, "service", svc),
+        patch.object(chat_api.graph, "stream", side_effect=_fake_combat_stream),
+    ):
+        events = list(chat_api._stream_turn("绕后劈砍哥布林", compact_log=True))
+
+    event_names = [e["event"] for e in events]
+    assert event_names == ["turn_result", "narrative_delta", "combat_log", "snapshot", "done"]
+
+    logs = store.list_narrative_logs()
+    assert len(logs) == 1
+    assert logs[0]["role"] == "combat"
+    assert "力量攻击「哥布林」成功 -18HP" in logs[0]["text"]
+    assert "哥布林 -7HP" in logs[0]["text"]
+
+
+def test_llm_utils_parses_think_tags_prose_and_content_blocks():
+    import pytest
+    from app.core.llm_utils import extract_text_content, parse_llm_json, strip_code_fence
+
+    assert extract_text_content([{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": '{"type":"rest"}'}]) == '{"type":"rest"}'
+    assert parse_llm_json('<think>先思考一下当前节点</think>\n{"type": "rest"}') == {"type": "rest"}
+    assert parse_llm_json('好的，动作如下：\n```json\n{"type": "wait"}\n```') == {"type": "wait"}
+    assert parse_llm_json('分析完毕，返回结果：{"type": "move", "target_node_id": "n2"} 祝好运') == {
+        "type": "move",
+        "target_node_id": "n2",
+    }
+    assert strip_code_fence("   ") == ""
+    with pytest.raises(ValueError):
+        parse_llm_json("")
+
+
+def test_plan_node_accepts_think_wrapped_and_content_block_responses(tmp_path: Path):
+    from types import SimpleNamespace
+    from app.agent import graph as graph_mod
+
+    store, svc = _make_env(tmp_path)
+    snapshot = svc.get_snapshot()
+
+    class _FakeBoundLLM:
+        def __init__(self, content):
+            self._content = content
+
+        def invoke(self, _messages):
+            return SimpleNamespace(content=self._content, response_metadata={"finish_reason": "stop"})
+
+    class _FakeLLM:
+        def __init__(self, content):
+            self._content = content
+
+        def bind(self, **_kwargs):
+            return _FakeBoundLLM(self._content)
+
+    state = {
+        "user_input": "原地休息一下",
+        "active_input": "原地休息一下",
+        "snapshot": snapshot,
+        "rag_hits": [],
+        "steps": [],
+        "plan_attempts": [],
+        "validation_errors": [],
+        "retry_count": 0,
+        "timings_ms": {},
+    }
+
+    with (
+        patch.object(graph_mod, "store", store),
+        patch.object(graph_mod, "service", svc),
+        patch.object(graph_mod, "_get_llm", return_value=_FakeLLM('<think>玩家要休息</think>{"type": "rest"}')),
+    ):
+        out = graph_mod.plan_node(state)
+
+    assert out["action"] == {"type": "rest"}
+    assert out["fallback_used"] is False
+    assert out["retry_count"] == 0
+
+    with (
+        patch.object(graph_mod, "store", store),
+        patch.object(graph_mod, "service", svc),
+        patch.object(
+            graph_mod,
+            "_get_llm",
+            return_value=_FakeLLM([{"type": "text", "text": '结果：{"type": "wait"}'}]),
+        ),
+    ):
+        out2 = graph_mod.plan_node(state)
+
+    assert out2["action"] == {"type": "wait"}
+    assert out2["fallback_used"] is False
+

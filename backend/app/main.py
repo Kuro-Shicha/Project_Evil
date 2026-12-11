@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.agent.simple_graph import ensure_initialized
+from app.runtime import ensure_initialized
 from app.api.chat import router as chat_router
 from app.api.game import router as game_router
 from app.api.llm import router as llm_router

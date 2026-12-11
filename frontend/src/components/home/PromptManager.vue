@@ -97,27 +97,23 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="crpg-panel space-y-4 p-6">
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#e0ceb1]/12 pb-3.5">
+  <section class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#1a1c2c] pb-3.5">
       <div class="flex items-center gap-2.5">
-        <FileText class="h-4 w-4 text-[#c59f60]" />
-        <h3 class="font-serif-rpg text-base font-bold text-[#f0e5d1]">
-          DM 叙事提示词
+        <FileText class="h-4 w-4 text-[#ff004d]" />
+        <h3 class="font-serif-rpg text-base font-bold text-[#1a1c2c]">
+          叙事风格设置
         </h3>
         <span
-          class="border px-2 py-0.5 text-[10.5px]"
-          :class="
-            isCustom
-              ? 'border-[#c59f60]/50 bg-[#261e13] text-[#e5c78e]'
-              : 'border-[#e0ceb1]/14 bg-[#12100d] text-[#8a7f71]'
-          "
+          v-if="isCustom"
+          class="bg-[#ffec27] px-1.5 py-0.5 text-[11px] font-bold text-[#1a1c2c]"
         >
-          {{ isCustom ? '自定义生效中' : '系统默认' }}
+          · 已自定义
         </span>
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] text-[#7c7265]">文风参考：</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-[11px] text-[#1a1c2c]/60">预设：</span>
         <button
           v-for="p in stylePresets"
           :key="p.label"
@@ -130,37 +126,37 @@ onMounted(() => {
       </div>
     </div>
 
-    <p class="text-xs leading-relaxed text-[#9a8f80]">
-      此处仅控制 DM 输出剧情的语气、字数与文风。底层规则路由、掷骰判定与数值边界由系统锁定，不会被此处修改影响。
+    <p class="text-xs leading-relaxed text-[#1a1c2c]/60">
+      仅控制剧情叙事的语气、字数与文风，不影响掷骰判定与数值结算。
     </p>
 
     <textarea
       v-model="promptText"
       :disabled="loading"
       rows="12"
-      placeholder="输入 DM 叙事提示词..."
+      placeholder="输入叙事风格要求..."
       class="crpg-input font-mono-rpg w-full p-4 text-xs leading-6"
     />
 
     <div
       v-if="errorMsg"
-      class="border border-[#c2414b]/50 bg-[#261215] px-3 py-2 text-xs text-[#f3b6bc]"
+      class="border-4 border-[#ff004d] bg-white px-3 py-2 text-xs font-bold text-[#ff004d]"
     >
       {{ errorMsg }}
     </div>
     <div
       v-if="statusMsg"
-      class="border border-[#4e8f6d]/50 bg-[#14241c] px-3 py-2 text-xs text-[#a3dec0]"
+      class="border-4 border-[#00e436] bg-white px-3 py-2 text-xs font-bold text-[#1a1c2c]"
     >
       {{ statusMsg }}
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[#e0ceb1]/12 pt-3.5">
-      <span class="font-mono-rpg text-xs text-[#7c7265]">
-        当前字数：{{ promptText.trim().length }} / 4000
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t-2 border-[#1a1c2c] pt-3.5">
+      <span class="font-mono-rpg text-xs text-[#1a1c2c]/60">
+        {{ promptText.trim().length }} / 4000 字
       </span>
 
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-3">
         <button
           type="button"
           :disabled="saving || loading"
@@ -177,7 +173,7 @@ onMounted(() => {
           @click="handleSave"
         >
           <Save class="h-3.5 w-3.5" />
-          {{ saving ? '保存中...' : '保存叙事提示词' }}
+          {{ saving ? '保存中...' : '保存' }}
         </button>
       </div>
     </div>

@@ -1,20 +1,44 @@
 import json
+import random
 from typing import Any
 import uuid
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-from app.core.models import Item
+from app.core.llm_utils import strip_code_fence
+from app.core.models import Item, VALID_ATTRS, normalize_shape_matrix
+from app.core.pixel_icons import sanitize_icon
 
-
-VALID_ATTRS = ("strength", "dexterity", "intelligence", "fortune", "will", "tolerance")
+# 物品生成输出上限（含 64 字符图标，最多 3 件）
+ITEM_GEN_MAX_TOKENS = 1200
 
 # 确定性数值安全边界：防止 LLM 生成破坏平衡的数值或超大占格
 RARITY_LIMITS: dict[str, dict[str, int]] = {
-    "common": {"min_mod": 1, "max_mod": 4, "max_attrs": 1, "max_w": 2, "max_h": 2},
-    "rare": {"min_mod": 4, "max_mod": 8, "max_attrs": 2, "max_w": 2, "max_h": 3},
-    "epic": {"min_mod": 7, "max_mod": 12, "max_attrs": 2, "max_w": 3, "max_h": 3},
+    "common": {"min_mod": 1, "max_mod": 4, "max_attrs": 1, "max_w": 2, "max_h": 2, "max_cells": 3},
+    "rare": {"min_mod": 4, "max_mod": 8, "max_attrs": 2, "max_w": 3, "max_h": 3, "max_cells": 4},
+    "epic": {"min_mod": 7, "max_mod": 12, "max_attrs": 2, "max_w": 3, "max_h": 3, "max_cells": 5},
+}
+
+# 按品质提供的多样不规则兜底形状（L/T/Z/拐角/十字等，避免全是单调矩形）
+_FALLBACK_SHAPES: dict[str, list[list[list[int]]]] = {
+    "common": [
+        [[1]],
+        [[1, 1]],
+        [[1, 0], [1, 1]],  # 小 L 角
+    ],
+    "rare": [
+        [[1, 0], [1, 0], [1, 1]],  # L 形（弯刀/手枪/拐杖）
+        [[1, 1, 1], [0, 1, 0]],    # T 形（战斧/重锤）
+        [[1, 1, 0], [0, 1, 1]],    # Z 形（锁链/异形组件）
+        [[1, 0], [1, 1]],          # 拐角
+    ],
+    "epic": [
+        [[0, 1, 0], [1, 1, 1], [0, 1, 0]],  # 十字形（圣徽/核心）
+        [[1, 1, 1], [0, 1, 0], [0, 1, 0]],  # 长 T 形（双手巨斧/法杖）
+        [[1, 0], [1, 0], [1, 1]],           # L 形
+        [[1, 1, 0], [0, 1, 1]],             # Z 形
+    ],
 }
 
 ITEM_GEN_SYSTEM_PROMPT = """你负责根据【世界观背景】、【掉落情境】与指定的【品质列表】，设计贴合当前场景的物品。
@@ -22,34 +46,40 @@ ITEM_GEN_SYSTEM_PROMPT = """你负责根据【世界观背景】、【掉落情�
 
 每个元素格式：
 {
-  "name": "具体朴实的中文物品名（2~7字，如“缺口短斧”“旧铜打火机”“裂屏终端”）",
+  "name": "具体朴实的中文物品名（2~7字，如“缺口战斧”“弯曲手铳”“裂屏终端”“旧铜十字徽”）",
   "description": "10~28字，只写材质、磨损痕迹或实际用途",
   "rarity": "common | rare | epic（严格等于指定品质）",
-  "width": 1~3 的整数（按实物比例：小件/芯片1x1，短刀1x2，长武器1x3，护甲/箱子2x2）,
-  "height": 1~3 的整数,
-  "modifiers": {"strength|dexterity|intelligence|fortune|will|tolerance": 正整数}
+  "shape": "二维 0/1 整数矩阵，1 表示物品实际占据的格子，0 表示空缺格（最大 3x3）。请根据物品真实轮廓设计形状，不要全是单调长条！例如：小药瓶/芯片 [[1]]，拐角/短柄 [[1,0],[1,1]]，手枪/弯刀 L形 [[1,0],[1,0],[1,1]]，战斧/重锤 T形 [[1,1,1],[0,1,0]]，锁链/导管 Z形 [[1,1,0],[0,1,1]]，圣徽/核心 十字形 [[0,1,0],[1,1,1],[0,1,0]]",
+  "modifiers": {"strength|dexterity|intelligence|fortune|will|tolerance": 正整数},
+  "icon": "64 字符字符串（8 行×8 列，按行拼接，无分隔符），8-bit 像素图标。字符取值：0=透明 1=深靛蓝(轮廓) 2=白 3=红 4=绿 5=蓝 6=黄。用 1 画轮廓、最多 2 种填充色画出该物品可辨认的剪影，背景留 0，至少 8 个非 0 字符"
 }
 
 写作约束：
 - 禁止使用“神秘的”“古老的”“散发着微弱光芒”“仿佛蕴含着力量”等空洞套话；
-- 数值范围：common 1条(1~4)，rare 1~2条(4~8)，epic 1~2条(7~12)。
+- 数值范围：common 1条(1~4)，rare 1~2条(4~8)，epic 1~2条(7~12)；
+- shape 必须是合法的二维 0/1 数组（如 [[1,1,1],[0,1,0]]），且 1 格之间互相连通。
 """
 
 
-def _strip_code_fence(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:]).strip()
-    return text
+def _sanitize_shape(raw: dict[str, Any], forced_rarity: str) -> list[list[int]]:
+    limits = RARITY_LIMITS.get(forced_rarity, RARITY_LIMITS["common"])
+    raw_shape = raw.get("shape")
+    if isinstance(raw_shape, list) and raw_shape and all(isinstance(r, list) for r in raw_shape):
+        norm = normalize_shape_matrix(raw_shape)
+        # 裁剪到品质允许的最大宽高
+        clamped = [row[: limits["max_w"]] for row in norm[: limits["max_h"]]]
+        clamped = normalize_shape_matrix(clamped)
+        ones = sum(sum(r) for r in clamped)
+        if 1 <= ones <= limits["max_cells"]:
+            return clamped
+    # 若未提供 shape 或超限，按品质从不规则形状库中随机抽取
+    return [list(r) for r in random.choice(_FALLBACK_SHAPES.get(forced_rarity, _FALLBACK_SHAPES["common"]))]
 
 
 def _sanitize_item(raw: dict[str, Any], forced_rarity: str) -> Item:
     """对 LLM 生成的原始道具字典做确定性边界钳位与 Schema 校验"""
     limits = RARITY_LIMITS.get(forced_rarity, RARITY_LIMITS["common"])
-
-    width = max(1, min(limits["max_w"], int(raw.get("width", 1))))
-    height = max(1, min(limits["max_h"], int(raw.get("height", 1))))
+    shape = _sanitize_shape(raw, forced_rarity)
 
     raw_mods = raw.get("modifiers") if isinstance(raw.get("modifiers"), dict) else {}
     clean_mods: dict[str, int] = {}
@@ -62,14 +92,19 @@ def _sanitize_item(raw: dict[str, Any], forced_rarity: str) -> Item:
             clamped = max(limits["min_mod"], min(limits["max_mod"], val))
             clean_mods[k] = clamped
 
+    name = str(raw.get("name") or "遗落物件").strip()[:16]
+    icon = sanitize_icon(raw.get("icon"), name=name)
+
     return Item(
         item_id=f"item_{uuid.uuid4().hex[:8]}",
-        name=str(raw.get("name") or "神秘遗物").strip()[:16],
-        description=str(raw.get("description") or "散发着奇异气息的战利品。").strip()[:80],
+        name=name,
+        description=str(raw.get("description") or "沾着灰尘的实用物件。").strip()[:80],
         rarity=forced_rarity,  # type: ignore[arg-type]
-        width=width,
-        height=height,
+        width=len(shape[0]),
+        height=len(shape),
+        shape=shape,
         modifiers=clean_mods,
+        icon=icon,
     )
 
 
@@ -79,7 +114,7 @@ def generate_items_via_llm(
     context: str,
     rarities: list[str],
 ) -> list[Item]:
-    """调用当前激活的 LLM 动态生成贴合世界观的道具，并经确定性规则钳位"""
+    """调用当前激活的 LLM 动态生成贴合世界观的异形道具，并经确定性规则钳位"""
     if not rarities:
         return []
 
@@ -90,13 +125,13 @@ def generate_items_via_llm(
         "drop_context": context,
         "rarities": rarities,
     }
-    resp = llm.invoke(
+    resp = llm.bind(max_tokens=ITEM_GEN_MAX_TOKENS).invoke(
         [
             SystemMessage(content=ITEM_GEN_SYSTEM_PROMPT),
             HumanMessage(content=json.dumps(prompt_payload, ensure_ascii=False)),
         ]
     )
-    parsed = json.loads(_strip_code_fence(str(resp.content)))
+    parsed = json.loads(strip_code_fence(str(resp.content)))
     if isinstance(parsed, dict):
         parsed = [parsed]
     if not isinstance(parsed, list):

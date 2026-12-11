@@ -21,6 +21,10 @@ backend/data/*.db-wal
 backend/data/*.db-shm
 backend/data/chroma_db/
 backend/data/graph_state.json
+backend/evals/reports/
+backend/data/worlds/*.json
+!backend/data/worlds/dark_forest.json
+!backend/data/worlds/cyber_ruins.json
 
 # Frontend (Vue / Vite)
 frontend/node_modules/

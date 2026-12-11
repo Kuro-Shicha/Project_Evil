@@ -5,7 +5,7 @@ import re
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.core.models import Entity, MapNode
+from app.core.models import Entity, MapGenConfig, MapNode
 
 
 WORLDS_DIR = Path(__file__).resolve().parents[2] / "data" / "worlds"
@@ -22,16 +22,19 @@ def validate_world_id(world_id: str) -> str:
 
 
 class WorldTemplate(BaseModel):
-    """外部可注入的世界观剧本插件 Schema"""
+    """外部可注入的世界观剧本插件 Schema（节点与敌人可选，默认由系统按世界观与 map_config 动态生成）"""
 
     world_id: str = Field(..., description="剧本唯一标识")
     title: str = Field(..., description="剧本标题")
     genre: str = Field(..., description="题材风格，如 暗黑奇幻 / 赛博朋克")
     background_prompt: str = Field(..., description="注入给 DM 的世界观背景提示词")
     goal: str = Field(..., description="本局游戏目标")
-    start_node_id: str = Field(..., description="起点节点ID")
-    nodes: list[MapNode] = Field(..., min_length=1, description="地图节点列表")
-    enemies: list[Entity] = Field(default_factory=list, description="剧本预设敌人列表")
+    map_config: MapGenConfig = Field(
+        default_factory=MapGenConfig, description="默认地图生成参数（层数、每层节点数、节点权重、敌人强度）"
+    )
+    start_node_id: str | None = Field(default=None, description="可选：静态预设起点节点ID")
+    nodes: list[MapNode] = Field(default_factory=list, description="可选：静态预设地图节点列表")
+    enemies: list[Entity] = Field(default_factory=list, description="可选：剧本预设敌人列表")
 
     @field_validator("world_id")
     @classmethod
@@ -40,13 +43,16 @@ class WorldTemplate(BaseModel):
 
 
 def validate_world_connectivity(template: WorldTemplate) -> None:
-    """BFS 校验地图连通性，防止出现无法到达的孤岛节点"""
+    """BFS 校验静态预设地图连通性；若剧本采用动态生成（nodes 为空）则直接通过"""
+    if not template.nodes:
+        return
     node_map = {n.node_id: n for n in template.nodes}
-    if template.start_node_id not in node_map:
-        raise ValueError(f"起点节点 {template.start_node_id} 不存在于 nodes 中")
+    start_id = template.start_node_id or template.nodes[0].node_id
+    if start_id not in node_map:
+        raise ValueError(f"起点节点 {start_id} 不存在于 nodes 中")
 
     visited: set[str] = set()
-    queue: deque[str] = deque([template.start_node_id])
+    queue: deque[str] = deque([start_id])
     while queue:
         cur = queue.popleft()
         if cur in visited:
@@ -78,6 +84,7 @@ def list_world_templates(worlds_dir: Path = WORLDS_DIR) -> list[dict]:
                     "goal": tpl.goal,
                     "node_count": len(tpl.nodes),
                     "enemy_count": len(tpl.enemies),
+                    "map_config": tpl.map_config.model_dump(mode="json"),
                 }
             )
         except Exception:
@@ -95,7 +102,10 @@ def load_world_template_from_file(path: Path) -> WorldTemplate:
 def load_world_template(world_id: str, worlds_dir: Path = WORLDS_DIR) -> WorldTemplate:
     validate_world_id(world_id)
     for path in worlds_dir.glob("*.json"):
-        tpl = load_world_template_from_file(path)
+        try:
+            tpl = load_world_template_from_file(path)
+        except Exception:
+            continue
         if tpl.world_id == world_id:
             return tpl
     raise ValueError(f"未找到世界观剧本插件: {world_id}")
