@@ -102,7 +102,10 @@ def load_world_template_from_file(path: Path) -> WorldTemplate:
 def load_world_template(world_id: str, worlds_dir: Path = WORLDS_DIR) -> WorldTemplate:
     validate_world_id(world_id)
     for path in worlds_dir.glob("*.json"):
-        tpl = load_world_template_from_file(path)
+        try:
+            tpl = load_world_template_from_file(path)
+        except Exception:
+            continue
         if tpl.world_id == world_id:
             return tpl
     raise ValueError(f"未找到世界观剧本插件: {world_id}")

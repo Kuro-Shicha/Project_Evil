@@ -23,7 +23,9 @@ SKILL_GEN_SYSTEM_PROMPT = """你是一个 TRPG 技能设计师，负责根据【
   "pierce_tolerance": true 或 false（法术/精神/脉冲类技能填 true，物理类填 false）,
   "status_name": "2~6字状态名或 null（如“破甲”“致盲”“动摇”“战意”）",
   "status_modifier": {"属性名": 整数}（enemy 减益填 -30~-5 的负整数，self 增益填 5~30 的正整数，最多 3 条属性；无状态填 {}）,
-  "status_duration": 2~4 的整数
+  "status_duration": 2~4 的整数,
+  "synergy_role": "setup | detonate | echo | sustain（setup=起手挂印, detonate=引爆带减益目标伤害×1.5并返蓝, echo=接在其他技能后耗蓝减半并减冷却, sustain=共鸣续航）",
+  "cooldown": 1 或 2（整数）
 }
 
 约束：
@@ -47,10 +49,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "破甲",
         "status_modifier": {"tolerance": -12},
         "status_duration": 3,
+        "synergy_role": "setup",
+        "cooldown": 1,
     },
     "dexterity": {
         "name": "疾影袭目",
-        "description": "借魔力加速突袭要害，造成伤害并削弱敌人敏捷与力量。",
+        "description": "借魔力加速突袭要害，造成伤害并削弱敌人敏捷与力量；接在任意其他技能后触发连携追击。",
         "attr_name": "dexterity",
         "mp_cost": 10,
         "target_type": "enemy",
@@ -61,10 +65,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "致盲",
         "status_modifier": {"dexterity": -12, "strength": -6},
         "status_duration": 3,
+        "synergy_role": "echo",
+        "cooldown": 1,
     },
     "intelligence": {
         "name": "秘法脉冲",
-        "description": "释放压缩的魔力冲击穿透护甲，并干扰敌人智力施法。",
+        "description": "释放压缩魔力冲击穿透护甲；攻击带负面状态的敌人时触发连携引爆，伤害×1.5并返还4MP。",
         "attr_name": "intelligence",
         "mp_cost": 12,
         "target_type": "enemy",
@@ -75,10 +81,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "干扰",
         "status_modifier": {"intelligence": -10},
         "status_duration": 2,
+        "synergy_role": "detonate",
+        "cooldown": 2,
     },
     "will": {
         "name": "凝神愈伤",
-        "description": "引导魔力稳固心神、回复生命并驱散一个负面状态。",
+        "description": "引导魔力稳固心神、回复生命并驱散负面状态；连携释放或已有增益时触发共鸣回蓝。",
         "attr_name": "will",
         "mp_cost": 14,
         "target_type": "self",
@@ -89,10 +97,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": None,
         "status_modifier": {},
         "status_duration": 2,
+        "synergy_role": "sustain",
+        "cooldown": 2,
     },
     "fortune": {
         "name": "厄运标记",
-        "description": "以魔力牵引变数击中破绽，削弱敌人运气与敏捷。",
+        "description": "以魔力牵引变数击中破绽，削弱敌人运气与敏捷，为后续引爆技能铺路。",
         "attr_name": "fortune",
         "mp_cost": 10,
         "target_type": "enemy",
@@ -103,10 +113,12 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "厄运",
         "status_modifier": {"fortune": -12, "dexterity": -6},
         "status_duration": 3,
+        "synergy_role": "setup",
+        "cooldown": 1,
     },
     "tolerance": {
         "name": "铁壁凝息",
-        "description": "以魔力强化体魄，短暂提升自身耐受与力量。",
+        "description": "强化体魄提升耐受与力量；接在任意其他技能后触发共鸣增幅，额外回蓝并延长增益。",
         "attr_name": "tolerance",
         "mp_cost": 10,
         "target_type": "self",
@@ -117,6 +129,8 @@ _FALLBACK_BY_ATTR: dict[str, dict[str, Any]] = {
         "status_name": "铁壁",
         "status_modifier": {"tolerance": 12, "strength": 6},
         "status_duration": 3,
+        "synergy_role": "sustain",
+        "cooldown": 2,
     },
 }
 
@@ -204,6 +218,20 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
     if not desc:
         desc = _FALLBACK_BY_ATTR.get(attr, _FALLBACK_BY_ATTR["strength"])["description"]
 
+    raw_role = str(raw.get("synergy_role") or "").strip()
+    if raw_role not in ("setup", "detonate", "echo", "sustain"):
+        if target_type == "self":
+            raw_role = "sustain"
+        elif effect_type == "damage":
+            raw_role = "detonate"
+        else:
+            raw_role = "setup"
+
+    try:
+        cooldown = max(1, min(2, int(raw.get("cooldown", 2 if raw_role in ("detonate", "sustain") else 1))))
+    except (TypeError, ValueError):
+        cooldown = 2 if raw_role in ("detonate", "sustain") else 1
+
     return Skill(
         skill_id=f"skill_{uuid.uuid4().hex[:8]}",
         name=name,
@@ -218,6 +246,8 @@ def sanitize_skill(raw: dict[str, Any], fallback_attr: str = "strength") -> Skil
         status_name=status_name,
         status_modifier=clean_mods,
         status_duration=status_duration,
+        synergy_role=raw_role,  # type: ignore[arg-type]
+        cooldown=cooldown,
     )
 
 

@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Integer, String, create_engine, event, select, update
+from sqlalchemy import JSON, Integer, LargeBinary, String, create_engine, event, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -118,12 +118,45 @@ class ItemCatalogRow(Base):
 
 
 class AppSettingRow(Base):
-    """全局持久化设置（如自定义 DM 叙事提示词，不随单局 reset 删除）"""
+    """全局持久化设置（如自定义 DM 叙事提示词、独立 Embedding 配置，不随单局 reset 删除）"""
 
     __tablename__ = "app_settings"
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[str] = mapped_column(String, default="")
+
+
+class KnowledgeChunkRow(Base):
+    """按世界观持久化的静态世界书/Lorebook 切片与向量缓存（不随单局 reset 删除）"""
+
+    __tablename__ = "knowledge_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String, primary_key=True)
+    world_id: Mapped[str] = mapped_column(String, index=True)
+    doc_name: Mapped[str] = mapped_column(String, default="")
+    title: Mapped[str] = mapped_column(String, default="")
+    content: Mapped[str] = mapped_column(String, default="")
+    visibility: Mapped[str] = mapped_column(String, default="public")  # "public" | "gm_only"
+    embedding_model: Mapped[str] = mapped_column(String, default="")
+    embedding_dim: Mapped[int] = mapped_column(Integer, default=0)
+    embedding_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, default=None)
+    updated_at: Mapped[str] = mapped_column(String, default="")
+
+
+class MemoryFactRow(Base):
+    """单局提炼的高信噪比长期事实记忆（随单局 reset 清空）"""
+
+    __tablename__ = "memory_facts"
+
+    fact_id: Mapped[str] = mapped_column(String, primary_key=True)
+    node_id: Mapped[str] = mapped_column(String, default="")
+    turn_index: Mapped[int] = mapped_column(Integer, default=0)
+    importance: Mapped[int] = mapped_column(Integer, default=3)
+    content: Mapped[str] = mapped_column(String, default="")
+    embedding_model: Mapped[str] = mapped_column(String, default="")
+    embedding_dim: Mapped[int] = mapped_column(Integer, default=0)
+    embedding_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, default=None)
+    created_at: Mapped[str] = mapped_column(String, default="")
 
 
 # ==================== Mapper / Repository ====================
@@ -155,6 +188,7 @@ class GameStore:
             MapNodeRow.__table__,
             GameEventRow.__table__,
             NarrativeLogRow.__table__,
+            MemoryFactRow.__table__,
         ]
         Base.metadata.drop_all(self.engine, tables=game_tables)
         Base.metadata.create_all(self.engine)
@@ -564,4 +598,107 @@ class GameStore:
         with Session(self.engine) as session:
             row = session.get(AgentTraceRow, trace_id)
             return row.data if row else None
+
+    # ---------- KnowledgeChunk (Lorebook) CRUD ----------
+
+    def save_knowledge_chunks(self, chunks: list[dict[str, Any]]) -> int:
+        if not chunks:
+            return 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with Session(self.engine) as session:
+            for item in chunks:
+                session.merge(
+                    KnowledgeChunkRow(
+                        chunk_id=str(item["chunk_id"]),
+                        world_id=str(item["world_id"]),
+                        doc_name=str(item.get("doc_name", "")),
+                        title=str(item.get("title", "")),
+                        content=str(item.get("content", "")),
+                        visibility=str(item.get("visibility", "public")),
+                        embedding_model=str(item.get("embedding_model", "")),
+                        embedding_dim=int(item.get("embedding_dim", 0)),
+                        embedding_blob=item.get("embedding_blob"),
+                        updated_at=str(item.get("updated_at") or now),
+                    )
+                )
+            session.commit()
+        return len(chunks)
+
+    def list_knowledge_chunks(
+        self,
+        world_id: str,
+        *,
+        visibilities: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            stmt = select(KnowledgeChunkRow).where(KnowledgeChunkRow.world_id == world_id)
+            if visibilities:
+                stmt = stmt.where(KnowledgeChunkRow.visibility.in_(visibilities))
+            rows = session.scalars(stmt).all()
+            return [
+                {
+                    "chunk_id": r.chunk_id,
+                    "world_id": r.world_id,
+                    "doc_name": r.doc_name,
+                    "title": r.title,
+                    "content": r.content,
+                    "visibility": r.visibility,
+                    "embedding_model": r.embedding_model,
+                    "embedding_dim": r.embedding_dim,
+                    "embedding_blob": r.embedding_blob,
+                    "updated_at": r.updated_at,
+                }
+                for r in rows
+            ]
+
+    def delete_knowledge_chunks(self, world_id: str, doc_name: str | None = None) -> int:
+        with Session(self.engine) as session:
+            stmt = select(KnowledgeChunkRow).where(KnowledgeChunkRow.world_id == world_id)
+            if doc_name is not None:
+                stmt = stmt.where(KnowledgeChunkRow.doc_name == doc_name)
+            rows = session.scalars(stmt).all()
+            count = len(rows)
+            for row in rows:
+                session.delete(row)
+            session.commit()
+            return count
+
+    # ---------- MemoryFact CRUD ----------
+
+    def save_memory_fact(self, fact: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload = {
+            "fact_id": str(fact["fact_id"]),
+            "node_id": str(fact.get("node_id", "")),
+            "turn_index": int(fact.get("turn_index", 0)),
+            "importance": int(fact.get("importance", 3)),
+            "content": str(fact.get("content", "")),
+            "embedding_model": str(fact.get("embedding_model", "")),
+            "embedding_dim": int(fact.get("embedding_dim", 0)),
+            "embedding_blob": fact.get("embedding_blob"),
+            "created_at": str(fact.get("created_at") or now),
+        }
+        with Session(self.engine) as session:
+            session.merge(MemoryFactRow(**payload))
+            session.commit()
+        return payload
+
+    def list_memory_facts(self, limit: int = 100) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            stmt = select(MemoryFactRow).order_by(MemoryFactRow.turn_index.desc()).limit(limit)
+            rows = session.scalars(stmt).all()
+            return [
+                {
+                    "fact_id": r.fact_id,
+                    "node_id": r.node_id,
+                    "turn_index": r.turn_index,
+                    "importance": r.importance,
+                    "content": r.content,
+                    "embedding_model": r.embedding_model,
+                    "embedding_dim": r.embedding_dim,
+                    "embedding_blob": r.embedding_blob,
+                    "created_at": r.created_at,
+                }
+                for r in rows
+            ]
 

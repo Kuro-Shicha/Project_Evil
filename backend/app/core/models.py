@@ -226,7 +226,7 @@ class Skill(BaseModel):
     attr_name: Literal[
         "strength", "dexterity", "intelligence", "fortune", "will", "tolerance"
     ] = Field(default="strength", description="技能判定依赖的属性")
-    mp_cost: int = Field(default=10, ge=6, le=30, description="施放消耗的魔力值")
+    mp_cost: int = Field(default=10, ge=4, le=30, description="施放消耗的魔力值")
     target_type: Literal["enemy", "self"] = Field(
         default="enemy", description="目标类型：enemy(敌方) / self(自身)"
     )
@@ -234,14 +234,20 @@ class Skill(BaseModel):
         default="debuff_attack",
         description="技能类型：damage / debuff_attack / heal / buff",
     )
-    damage_bonus: int = Field(default=0, ge=0, le=12, description="额外伤害加成")
-    heal_amount: int = Field(default=0, ge=0, le=35, description="基础生命回复量")
+    damage_bonus: int = Field(default=0, ge=0, le=16, description="额外伤害加成")
+    heal_amount: int = Field(default=0, ge=0, le=40, description="基础生命回复量")
     pierce_tolerance: bool = Field(default=False, description="是否穿透物理耐受（改受意志减免）")
     status_name: str | None = Field(default=None, description="附加的状态效果名")
     status_modifier: dict[str, int] = Field(
         default_factory=dict, description="附加状态的属性修正字典"
     )
-    status_duration: int = Field(default=2, ge=1, le=4, description="状态持续回合数")
+    status_duration: int = Field(default=2, ge=1, le=5, description="状态持续回合数")
+    synergy_role: Literal["setup", "detonate", "echo", "sustain"] = Field(
+        default="setup",
+        description="技能联动定位：setup(起手挂印) / detonate(引爆终结) / echo(连携追击) / sustain(共鸣续航)",
+    )
+    cooldown: int = Field(default=1, ge=0, le=3, description="施放后的冷却回合数（鼓励多技能轮转联动）")
+    current_cooldown: int = Field(default=0, ge=0, le=3, description="当前剩余冷却回合数")
 
 
 class NpcInfo(BaseModel):
@@ -282,6 +288,30 @@ class InventoryGrid(BaseModel):
     pending_loot: list[Item] = Field(default_factory=list, description="待拾取的战利品暂存区")
 
 
+class EnemyIntent(BaseModel):
+    """敌人下回合行动意图预告（杀戮尖塔式明牌博弈核心）"""
+
+    action_type: Literal[
+        "power_attack", "agile_strike", "spell_cast", "intimidate", "guard_recover"
+    ]
+    label: str = Field(..., description="中文意图名（如 强力猛击 / 秘法冲击）")
+    attr_name: str = Field(default="strength", description="该意图检定所用属性")
+    estimated_damage: int = Field(default=0, ge=0, description="预计伤害值（0 表示非直伤意图）")
+    summary: str = Field(default="", description="一句话效果预告（如 预计 14 伤 / 施加「震慑」）")
+
+
+class ShopOffer(BaseModel):
+    """行商补给站商品条目"""
+
+    offer_id: str
+    kind: Literal["item", "supply", "cleanse", "extra_dice"]
+    label: str
+    description: str = ""
+    price: int = Field(ge=0)
+    purchased: bool = False
+    item: Item | None = None
+
+
 # 实体类
 class Entity(BaseModel):
     # 游戏实体（角色、NPC 等）
@@ -293,9 +323,10 @@ class Entity(BaseModel):
     max_hp: int = Field(..., description="最大生命值")
     mp: int = Field(..., description="魔法值")
     max_mp: int = Field(..., description="最大魔法值")
+    gold: int = Field(default=60, ge=0, description="远征货币（用于在行商节点购买遗物/补给/净化服务）")
     supplies: int = Field(default=8, ge=0, le=20, description="远征补给（行军/绕路/精英路线消耗）")
     max_supplies: int = Field(default=12, ge=1, le=20, description="补给携带上限")
-    stress: int = Field(default=0, ge=0, le=100, description="压力值（0~100，高压力会削弱意志与运气）")
+    stress: int = Field(default=0, ge=0, le=100, description="压力值（0~100，高压力会削弱意志与运气，满 100 触发崩坏/顿悟检定）")
     max_stress: int = Field(default=100, ge=50, le=200, description="压力上限")
     is_alive: bool = True
     extra_dice: list[int] = Field(default_factory=list, description="额外骰子面数列表", max_length=5)
@@ -305,6 +336,18 @@ class Entity(BaseModel):
     )
     pending_skills: list[Skill] = Field(
         default_factory=list, description="技能栏满 4 个时待选择替换或放弃的新领悟技能"
+    )
+    skill_reward_choices: list[Skill] = Field(
+        default_factory=list, description="战斗/精英结算后的技能三选一候选池"
+    )
+    next_intent: EnemyIntent | None = Field(
+        default=None, description="敌人下一回合明牌预告的行动意图"
+    )
+    combat_item_used_this_turn: bool = Field(
+        default=False, description="本战斗回合是否已使用过 1 次免费快速道具"
+    )
+    last_skill_id: str | None = Field(
+        default=None, description="本场战斗上一回合释放的技能 ID（用于触发连携接力/共鸣）"
     )
     inventory: InventoryGrid = Field(default_factory=InventoryGrid, description="塔科夫式二维格子物品栏")
 
@@ -330,17 +373,21 @@ class Entity(BaseModel):
 
 # 地图节点
 class NodeType(Enum):
-    # 地图节点类型（仅决定到达时不同随机事件的生成概率）
+    # 地图节点类型：普通/精英/首领战、不期而遇、营火休整、行商补给、遗物宝箱
     COMBAT = "combat"
     EVENT = "event"
     TOWN = "town"
+    SHOP = "shop"
+    TREASURE = "treasure"
 
 
 class EventType(str, Enum):
-    # 节点到达时随机触发的事件类型
+    # 节点到达时触发的事件类型
     COMBAT = "combat"
     ENCOUNTER = "encounter"
     REST = "rest"
+    SHOP = "shop"
+    TREASURE = "treasure"
 
 
 class EventChoice(BaseModel):
@@ -369,12 +416,18 @@ class EventChoice(BaseModel):
 class NodeEvent(BaseModel):
     # 节点唯一触发的事件实例
     event_id: str = Field(..., description="事件实例唯一标识")
-    event_type: EventType = Field(..., description="事件类型：combat / encounter / rest")
+    event_type: EventType = Field(..., description="事件类型：combat / encounter / rest / shop / treasure")
     title: str = Field(..., description="事件标题")
     description: str = Field(default="", description="事件情境描述")
     resolved: bool = Field(default=False, description="事件是否已结束")
     choices: list[EventChoice] = Field(
         default_factory=list, description="遭遇事件提供的 2~3 个有后果方案"
+    )
+    shop_offers: list[ShopOffer] = Field(
+        default_factory=list, description="行商节点商品列表"
+    )
+    treasure_choices: list[Item] = Field(
+        default_factory=list, description="遗物宝箱 3 选 1 候选道具"
     )
     resolution_summary: str | None = Field(default=None, description="事件结算结果摘要")
 

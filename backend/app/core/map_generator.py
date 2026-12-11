@@ -62,6 +62,10 @@ def _assign_route_profile(
 
     if node_type == NodeType.TOWN:
         return "safe", "rest", 1, "sanctuary", max(0, base_diff - 4)
+    if node_type == NodeType.SHOP:
+        return "safe", "supply", 1, "shop", max(0, base_diff - 4)
+    if node_type == NodeType.TREASURE:
+        return "safe", "rare_loot", 1, "treasure", max(0, base_diff - 4)
 
     if node_type == NodeType.COMBAT:
         can_elite = layer_idx >= 2 and layer_idx < total_layers - 1
@@ -112,12 +116,22 @@ def generate_layered_map_skeleton(
             types = [NodeType.COMBAT]
         else:
             types = [_pick_node_type(cfg.node_weights) for _ in range(count)]
-            # 定期在第 3, 6, 9, 12 层（或终局前一层）安插一处城镇整备路线
+            # 定期在第 3, 6, 9, 12 层（或终局前一层）安插营火整备路线
             if cfg.node_weights.town > 0 and (
                 layer_idx % 3 == 0 or (total_layers >= 5 and layer_idx == total_layers - 2)
             ):
                 if NodeType.TOWN not in types:
                     types[0] = NodeType.TOWN
+
+            # 中段固定安插 1 个遗物宝箱节点（得偿所愿），前中段与 Boss 前一层安插行商补给站（仅当非纯战斗地图时）
+            allow_utility = cfg.node_weights.town > 0 or cfg.node_weights.event > 0
+            mid_layer = total_layers // 2
+            if allow_utility and total_layers >= 5 and layer_idx == mid_layer and count >= 2:
+                types[min(1, count - 1)] = NodeType.TREASURE
+            if allow_utility and total_layers >= 5 and layer_idx in (2, total_layers - 2) and count >= 2:
+                shop_slot = 1 if types[0] == NodeType.TOWN else 0
+                if types[shop_slot] not in (NodeType.TOWN, NodeType.TREASURE):
+                    types[shop_slot] = NodeType.SHOP
 
             # 若本层有 >=2 个节点且全部同类型，在允许（权重 > 0）的类型中制造路线差异
             if count >= 2 and len(set(types)) == 1:
@@ -137,8 +151,14 @@ def generate_layered_map_skeleton(
                     elif cfg.node_weights.event > 0:
                         types[-1] = NodeType.EVENT
 
-            # 排序让“安全/城镇 → 事件 → 普通战斗 → 精英战斗”呈清晰上下分层，方便玩家肉眼对比路线
-            type_order = {NodeType.TOWN: 0, NodeType.EVENT: 1, NodeType.COMBAT: 2}
+            # 排序让“营火 → 行商 → 宝箱 → 不期而遇 → 普通战 → 精英战”呈清晰上下分层，方便路线规划
+            type_order = {
+                NodeType.TOWN: 0,
+                NodeType.SHOP: 1,
+                NodeType.TREASURE: 2,
+                NodeType.EVENT: 3,
+                NodeType.COMBAT: 4,
+            }
             types.sort(key=lambda t: type_order[t])
 
         # 每隔 2~3 层（layer >= 2）在最末槽位的战斗节点安排 1 个高风险精英路线
@@ -174,11 +194,15 @@ def generate_layered_map_skeleton(
             elif risk_level == "elite":
                 placeholder_name = f"精英险地 {layer_idx}{letters[slot]}"
             elif node_type == NodeType.TOWN:
-                placeholder_name = f"前哨营地 {layer_idx}{letters[slot]}"
+                placeholder_name = f"营火休整 {layer_idx}{letters[slot]}"
+            elif node_type == NodeType.SHOP:
+                placeholder_name = f"诡意行商 {layer_idx}{letters[slot]}"
+            elif node_type == NodeType.TREASURE:
+                placeholder_name = f"遗物宝箱 {layer_idx}{letters[slot]}"
             elif node_type == NodeType.COMBAT:
                 placeholder_name = f"敌阵区域 {layer_idx}{letters[slot]}"
             else:
-                placeholder_name = f"事件区域 {layer_idx}{letters[slot]}"
+                placeholder_name = f"不期而遇 {layer_idx}{letters[slot]}"
 
             layer_nodes.append(
                 MapNode(
@@ -208,17 +232,17 @@ def generate_layered_map_skeleton(
     if cfg.node_weights.town > 0 and mid_nodes and not any(n.node_type == NodeType.TOWN for n in mid_nodes):
         pick = mid_nodes[len(mid_nodes) // 2]
         pick.node_type = NodeType.TOWN
+        pick.node_name = f"休整营地 {pick.layer}"
+        pick.difficulty = max(0, pick.difficulty - 6)
         pick.risk_level = "safe"
         pick.reward_hint = "rest"
         pick.supply_cost = 1
         pick.special_tag = "sanctuary"
 
-    # 2. 层间连边（低交叉分层 DAG + 适度分叉，让玩家每步都能比较 2 条以上后续路线）
+    # 2. 层间单向连边（杀戮尖塔 / 集成战略式不可逆分层 DAG，每一次岔路选择都是路线承诺）
     def _connect(a: MapNode, b: MapNode) -> None:
         if b.node_id not in a.neighbor_nodes:
             a.neighbor_nodes.append(b.node_id)
-        if a.node_id not in b.neighbor_nodes:
-            b.neighbor_nodes.append(a.node_id)
 
     for layer_idx in range(total_layers - 1):
         cur_layer = layers[layer_idx]
