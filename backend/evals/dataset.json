@@ -148,7 +148,7 @@
   {
     "id": "rag_04_node_lore_recall",
     "category": "rag_grounding",
-    "setup": "town_start",
+    "setup": "visited_forest",
     "user_input": "迷雾森林里有什么危险挡路？",
     "expected_rag_source_types": ["node_lore"],
     "expected_rag_keywords": ["毒藤", "迷雾森林"]

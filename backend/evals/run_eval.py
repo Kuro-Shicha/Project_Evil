@@ -188,6 +188,13 @@ def _prepare_scenario(store: GameStore, svc: GameService, setup: str) -> None:
         )
         return
 
+    if setup == "visited_forest":
+        n2 = store.get_node("node_2")
+        if n2 is not None:
+            n2.visited = True
+            store.save_node(n2)
+        return
+
 
 def check_narrative_faithfulness(narrative: str, result: dict[str, Any] | None) -> tuple[bool, list[str]]:
     """检查叙事是否忠于真实执行结果（不泄露原始数值、不掩盖规则拦截）"""
