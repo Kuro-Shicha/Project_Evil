@@ -3,6 +3,7 @@ from collections.abc import Callable
 import threading
 from typing import Any
 
+from app.core.default_lorebooks import seed_default_lorebooks
 from app.core.dice import roll_check
 from app.core.map_generator import generate_layered_map_skeleton
 from app.core.models import (
@@ -279,6 +280,9 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
                     start_node_id=tpl.start_node_id or tpl.nodes[0].node_id,
                 )
 
+            self.store.reset()
+            seed_default_lorebooks(self.store, tpl.world_id)
+
             all_entities_map: dict[str, Entity] = {
                 player.entity_id: player,
                 **{e.entity_id: e for e in cloned_enemies},
@@ -294,7 +298,6 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
                     prev_node_name=None,
                 )
 
-            self.store.reset()
             self.store.commit_turn(
                 version=0,
                 action_count=0,
@@ -446,11 +449,15 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
                 if player.supplies >= travel_cost:
                     player.supplies -= travel_cost
                 else:
+                    # 按缺口比例施加饥饿消耗，避免持有部分补给时仍承受全额惩罚
+                    shortfall_ratio = (travel_cost - player.supplies) / travel_cost
                     player.supplies = 0
                     starvation_attrition = True
-                    player.stress = min(player.max_stress, player.stress + 12)
+                    stress_gain = max(4, int(round(12 * shortfall_ratio)))
+                    hp_loss = max(2, int(round(6 * shortfall_ratio)))
+                    player.stress = min(player.max_stress, player.stress + stress_gain)
                     if player.hp > 1:
-                        player.hp = max(1, player.hp - 6)
+                        player.hp = max(1, player.hp - hp_loss)
 
             if is_first_visit:
                 if target_node.is_boss_node or target_node.risk_level == "boss":

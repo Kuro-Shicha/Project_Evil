@@ -68,6 +68,8 @@ def build_minimal_combat_log(action_kind: str, result: dict[str, Any]) -> str:
 
     elif action_kind == "cast_skill":
         skill_name = result.get("skill_name") or "技能"
+        synergy = result.get("synergy_triggered") or {}
+        syn_prefix = f"【{synergy['label']}】" if synergy.get("label") else ""
         if result.get("defender_name"):
             target = result["defender_name"]
             if not result.get("player_acted", True):
@@ -77,7 +79,7 @@ def build_minimal_combat_log(action_kind: str, result: dict[str, Any]) -> str:
                 backlash = int(result.get("backlash_damage") or 0)
                 eff = result.get("applied_effect") or {}
                 if dmg > 0:
-                    seg = f"「{skill_name}」→「{target}」-{dmg}HP"
+                    seg = f"{syn_prefix}「{skill_name}」→「{target}」-{dmg}HP"
                     if eff.get("name"):
                         seg += f"({eff['name']})"
                     if result.get("defender_is_alive") is False:
@@ -86,7 +88,7 @@ def build_minimal_combat_log(action_kind: str, result: dict[str, Any]) -> str:
                 elif backlash > 0:
                     segments.append(f"「{skill_name}」大失败 反噬-{backlash}HP")
                 else:
-                    segments.append(f"「{skill_name}」→「{target}」未命中")
+                    segments.append(f"{syn_prefix}「{skill_name}」→「{target}」未命中")
         else:
             sub: list[str] = []
             healed = int(result.get("healed_hp") or 0)
@@ -97,8 +99,10 @@ def build_minimal_combat_log(action_kind: str, result: dict[str, Any]) -> str:
             eff = result.get("applied_effect") or {}
             if eff.get("name"):
                 sub.append(f"获得「{eff['name']}」")
+            if synergy.get("mp_refund"):
+                sub.append(f"+{synergy['mp_refund']}MP")
             detail = " ".join(sub) if sub else "生效"
-            segments.append(f"释放「{skill_name}」{detail}")
+            segments.append(f"{syn_prefix}释放「{skill_name}」{detail}")
 
     elif action_kind == "use_item":
         item_name = result.get("item_name") or "道具"
@@ -108,7 +112,12 @@ def build_minimal_combat_log(action_kind: str, result: dict[str, Any]) -> str:
         if int(result.get("healed_mp") or 0) > 0:
             sub.append(f"+{result['healed_mp']}MP")
         detail = " ".join(sub) if sub else "已使用"
-        segments.append(f"使用「{item_name}」{detail}")
+        prefix = "快速道具" if result.get("quick_action") else "使用"
+        segments.append(f"{prefix}「{item_name}」{detail}")
+
+    elif action_kind == "defend":
+        mp_gain = int(result.get("healed_mp") or 0)
+        segments.append(f"防守架势（受击减半 +{mp_gain}MP -5压力）")
 
     enemy_parts = summarize_enemy_turns(result.get("enemy_turns") or [])
     if enemy_parts:
