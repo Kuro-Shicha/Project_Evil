@@ -20,13 +20,24 @@ from app.core.models import (
 )
 from app.core.world_loader import load_world_template
 from app.database.store import GameStore
+from app.services.check_service import CheckNpcMixin
 from app.services.combat_service import (
     SPELL_MP_COST,
     CombatMixin,
 )
 from app.services.event_service import EventMixin
 from app.services.inventory_service import InventoryMixin
+from app.services.rules.entity_rules import (
+    append_victory_event as _rule_append_victory_event,
+    apply_status_effect as _rule_apply_status_effect,
+    build_updated_meta as _rule_build_updated_meta,
+    cleanse_first_negative_status as _rule_cleanse_first_negative_status,
+    determine_risk_level as _rule_determine_risk_level,
+    ensure_game_active as _rule_ensure_game_active,
+    tick_status_effects as _rule_tick_status_effects,
+)
 from app.services.skill_service import SkillMixin
+from app.services.town_shop_service import TownShopMixin
 
 __all__ = [
     "GameService",
@@ -34,8 +45,8 @@ __all__ = [
 ]
 
 
-class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
-    """游戏核心规则门面：组合技能、战斗、事件与背包模块，统一提供原子提交与并发保护"""
+class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMixin, InventoryMixin):
+    """游戏核心规则门面：组合技能、战斗、营地/行商、检定/NPC、事件与背包模块，统一提供原子提交与并发保护"""
 
     def __init__(self, store: GameStore, llm_provider: Callable[[], Any] | None = None):
         self.store = store
@@ -45,6 +56,20 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
     @staticmethod
     def _roll_check(*args: Any, **kwargs: Any) -> dict:
         return roll_check(*args, **kwargs)
+
+    def _load_active_context(
+        self, player_id: str = "player_1"
+    ) -> tuple[dict[str, Any], MapNode, Entity]:
+        """统一加载当前世界、节点与玩家并校验对局未终结。"""
+        world = self.store.get_world()
+        if world is None:
+            raise RuntimeError("世界尚未初始化")
+        current_node = self.store.get_node(world["current_node_id"])
+        player = self.store.get_entity(player_id)
+        if current_node is None or player is None:
+            raise ValueError("节点或玩家不存在")
+        _rule_ensure_game_active(world, player)
+        return world, current_node, player
 
     def _load_node_enemies(self, node: MapNode) -> dict[str, Entity]:
         """加载指定节点上所有存在的敌人实体映射"""
@@ -57,30 +82,13 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
 
     @staticmethod
     def _cleanse_first_negative_status(entity: Entity) -> str | None:
-        """驱散实体身上的第一个负面状态并返回其名称"""
-        neg_idx = next(
-            (
-                idx
-                for idx, ef in enumerate(entity.status_effects)
-                if any(v < 0 for v in ef.modifier.values())
-            ),
-            None,
-        )
-        if neg_idx is not None:
-            return entity.status_effects.pop(neg_idx).name
-        return None
+        return _rule_cleanse_first_negative_status(entity)
 
     @staticmethod
     def _build_updated_meta(
         world: dict[str, Any], player: Entity, victory_now: bool
     ) -> dict[str, Any]:
-        """根据玩家生死与通关判定生成更新后的 world.meta"""
-        updated_meta = dict(world.get("meta") or {})
-        if not player.is_alive:
-            updated_meta["game_status"] = "defeat"
-        elif victory_now:
-            updated_meta["game_status"] = "victory"
-        return updated_meta
+        return _rule_build_updated_meta(world, player, victory_now)
 
     @staticmethod
     def _append_victory_event(
@@ -91,68 +99,25 @@ class GameService(SkillMixin, CombatMixin, EventMixin, InventoryMixin):
         current_node: MapNode,
         updated_meta: dict[str, Any],
     ) -> int:
-        """若本回合达成通关，则递增版本号并追加 game_victory 事件"""
-        if victory_now:
-            version += 1
-            events_to_append.append(
-                (
-                    version,
-                    "game_victory",
-                    {
-                        "player_id": player.entity_id,
-                        "boss_node_id": current_node.node_id,
-                        "goal": updated_meta.get("goal", ""),
-                    },
-                )
-            )
-        return version
+        return _rule_append_victory_event(
+            events_to_append, version, victory_now, player, current_node, updated_meta
+        )
 
     @staticmethod
     def _determine_risk_level(event_type: EventType, difficulty: int) -> str:
-        """由规则引擎根据事件类型与节点难度确定性裁定风险等级，不信任 LLM 传入的低风险参数"""
-        if event_type == EventType.REST:
-            return "low"
-        if event_type == EventType.COMBAT:
-            return "high" if difficulty >= 10 else "medium"
-        if difficulty >= 10:
-            return "high"
-        if difficulty >= 5:
-            return "medium"
-        return "low"
+        return _rule_determine_risk_level(event_type, difficulty)
 
     @staticmethod
     def _ensure_game_active(world: dict[str, Any], player: Entity) -> None:
-        status = (world.get("meta") or {}).get("game_status", "playing")
-        if status == "victory":
-            raise ValueError("本局已经通关胜利！可以查看结算战绩或开启新局")
-        if not player.is_alive or status == "defeat":
-            raise ValueError(f"{player.name}已死亡，无法继续行动")
+        _rule_ensure_game_active(world, player)
 
     @staticmethod
     def _tick_status_effects(entity: Entity, skip_names: set[str] | None = None) -> None:
-        """回合结束时递减临时状态持续回合数，归零自动清除（duration == -1 表示永久）"""
-        skip = skip_names or set()
-        remaining: list[StatusEffect] = []
-        for ef in entity.status_effects:
-            if ef.duration < 0 or ef.name in skip:
-                remaining.append(ef)
-                continue
-            next_dur = ef.duration - 1
-            if next_dur > 0:
-                remaining.append(ef.model_copy(update={"duration": next_dur}))
-        entity.status_effects = remaining
+        _rule_tick_status_effects(entity, skip_names=skip_names)
 
     @staticmethod
     def _apply_status_effect(entity: Entity, effect: StatusEffect, max_effects: int = 4) -> None:
-        """施加或刷新同名状态效果（防止无限叠加），并限制同时生效数量"""
-        filtered = [ef for ef in entity.status_effects if ef.name != effect.name]
-        filtered.append(effect)
-        if len(filtered) > max_effects:
-            permanent = [ef for ef in filtered if ef.duration < 0]
-            temp = [ef for ef in filtered if ef.duration >= 0]
-            keep_temp = max(1, max_effects - len(permanent))
-            filtered = permanent + temp[-keep_temp:]
-        entity.status_effects = filtered
+        _rule_apply_status_effect(entity, effect, max_effects=max_effects)
 
     @staticmethod
     def _build_map_from_template(
