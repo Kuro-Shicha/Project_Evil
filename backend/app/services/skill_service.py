@@ -11,6 +11,7 @@ from app.core.models import (
     VALID_ATTRS,
 )
 from app.core.skill_generator import fallback_skill_for_attr, generate_skill_via_llm
+from app.services.rules.combat_rules import apply_sustain_skill_synergy
 
 
 class SkillMixin:
@@ -386,23 +387,9 @@ class SkillMixin:
                     spent_mp = mp_cost
                     player.mp = max(0, player.mp - spent_mp)
 
-                    has_pos_buff = any(
-                        any(v > 0 for v in ef.modifier.values()) for ef in player.status_effects
+                    synergy_triggered = apply_sustain_skill_synergy(
+                        player, skill, in_combat=in_combat
                     )
-                    if in_combat and skill.synergy_role == "sustain" and (
-                        has_pos_buff or (player.last_skill_id and player.last_skill_id != skill.skill_id)
-                    ):
-                        mp_refund = min(player.max_mp - player.mp, 6)
-                        player.mp += mp_refund
-                        for ef in player.status_effects:
-                            if any(v > 0 for v in ef.modifier.values()):
-                                ef.duration = min(6, ef.duration + 1)
-                        synergy_triggered = {
-                            "role": "sustain",
-                            "label": "共鸣增幅",
-                            "mp_refund": mp_refund,
-                            "detail": f"额外恢复 +{mp_refund} MP 并延长已有正面增益 1 回合",
-                        }
                     stat_val = getattr(player.get_effective_attributes(), attr_name)
                     roll_res = self._roll_check(
                         stat_val,

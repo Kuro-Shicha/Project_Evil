@@ -14,6 +14,10 @@ from app.core.models import (
     StatusEffect,
 )
 from app.services.rules.combat_rules import (
+    ENEMY_INTENT_BUILDERS,
+    ENEMY_INTENT_RESOLVERS,
+    apply_offensive_skill_synergy,
+    apply_sustain_skill_synergy,
     build_enemy_intent,
     compute_evasion_modifier,
     resolve_enemy_attack,
@@ -136,3 +140,41 @@ def test_node_rules_enemy_scaling_and_move_lock():
     assert get_move_lock_reason(normal_node, {normal_enemy.entity_id: normal_enemy}) is not None
     normal_enemy.is_alive = False
     assert get_move_lock_reason(normal_node, {normal_enemy.entity_id: normal_enemy}) is None
+
+
+def test_combat_rules_ocp_registries_and_skill_synergies():
+    # OCP 不变量：每个敌人意图构建器与结算器一一对应
+    assert set(ENEMY_INTENT_BUILDERS.keys()) == set(ENEMY_INTENT_RESOLVERS.keys())
+
+    attacker = _make_entity("player_1", is_player=True)
+    attacker.mp = 20
+    defender = _make_entity("e1", is_player=False)
+    apply_status_effect(defender, StatusEffect(name="破甲", modifier={"tolerance": -8}, duration=2))
+
+    detonate_skill = Skill(
+        skill_id="sk_det", name="裁决引爆", attr_name="strength", mp_cost=10, synergy_role="detonate"
+    )
+    mult, diff_bonus, trig = apply_offensive_skill_synergy(attacker, defender, detonate_skill)
+    assert mult == 1.5 and diff_bonus == -8 and trig is not None and trig["role"] == "detonate"
+    assert attacker.mp == 24
+
+    echo_skill = Skill(
+        skill_id="sk_echo", name="迅影追击", attr_name="dexterity", mp_cost=8, synergy_role="echo"
+    )
+    other_skill = Skill(
+        skill_id="sk_setup", name="破甲刺", attr_name="strength", mp_cost=6, cooldown=2, current_cooldown=2
+    )
+    attacker.skills = [other_skill, echo_skill]
+    attacker.last_skill_id = "sk_setup"
+    mult2, diff_bonus2, trig2 = apply_offensive_skill_synergy(attacker, defender, echo_skill)
+    assert mult2 == 1.35 and diff_bonus2 == 0 and trig2 is not None and trig2["role"] == "echo"
+    assert other_skill.current_cooldown == 1
+
+    sustain_skill = Skill(
+        skill_id="sk_sus", name="圣愈共鸣", attr_name="will", mp_cost=8, target_type="self", synergy_role="sustain"
+    )
+    apply_status_effect(attacker, StatusEffect(name="专注", modifier={"will": 8}, duration=2))
+    trig3 = apply_sustain_skill_synergy(attacker, sustain_skill, in_combat=True)
+    assert trig3 is not None and trig3["role"] == "sustain"
+    assert attacker.status_effects[0].duration == 3
+

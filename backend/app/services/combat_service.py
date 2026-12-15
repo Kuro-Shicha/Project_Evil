@@ -12,8 +12,12 @@ from app.core.models import (
 )
 from app.services.rules.combat_rules import (
     COMBAT_ATTACK_ATTRS,
+    DEFEND_DAMAGE_MULTIPLIER,
+    DEFEND_MP_GAIN,
+    DEFEND_STRESS_RELIEF,
     ENEMY_SPELL_MP_COST,
     SPELL_MP_COST,
+    apply_offensive_skill_synergy,
     build_enemy_intent as _rule_build_enemy_intent,
     choose_enemy_intent as _rule_choose_enemy_intent,
     compute_evasion_modifier as _rule_compute_evasion_modifier,
@@ -162,16 +166,9 @@ class CombatMixin:
         return newly_killed, dropped_loot, loot_error, learned_skill, pending_skill, victory_now
 
     def defend(self, player_id: str = "player_1") -> dict:
-        """防守架势（杀戮尖塔核心战术动作）：本回合受击伤害减半、恢复 +8 MP、压力 -5，并执行敌人明牌意图"""
+        """防守架势（杀戮尖塔核心战术动作）：本回合受击伤害减半、恢复 MP、降低压力，并执行敌人明牌意图。"""
         with self._lock:
-            world = self.store.get_world()
-            if world is None:
-                raise RuntimeError("世界尚未初始化")
-            current_node = self.store.get_node(world["current_node_id"])
-            player = self.store.get_entity(player_id)
-            if current_node is None or player is None:
-                raise ValueError("节点或玩家不存在")
-            self._ensure_game_active(world, player)
+            world, current_node, player = self._load_active_context(player_id)
 
             evt = current_node.active_event
             if evt is None or evt.event_type != EventType.COMBAT or current_node.event_resolved:
@@ -182,10 +179,10 @@ class CombatMixin:
             if not alive_before:
                 raise ValueError("当前节点没有存活的敌人")
 
-            healed_mp = min(player.max_mp - player.mp, 8)
+            healed_mp = min(player.max_mp - player.mp, DEFEND_MP_GAIN)
             player.mp += healed_mp
             stress_before = player.stress
-            player.stress = max(0, player.stress - 5)
+            player.stress = max(0, player.stress - DEFEND_STRESS_RELIEF)
             stress_delta = player.stress - stress_before
 
             newly_applied_player_statuses: set[str] = set()
@@ -194,7 +191,7 @@ class CombatMixin:
                 alive_before,
                 player,
                 current_node.difficulty,
-                damage_mult=0.5,
+                damage_mult=DEFEND_DAMAGE_MULTIPLIER,
                 newly_applied_player_statuses=newly_applied_player_statuses,
                 newly_applied_enemy_statuses=newly_applied_enemy_statuses,
             )
@@ -320,40 +317,10 @@ class CombatMixin:
             atk_stat = getattr(attacker.get_effective_attributes(), attr_name)
             def_eff = defender.get_effective_attributes()
 
-            # 计算技能联动增益（引爆终结 detonate / 连携追击 echo）
-            synergy_dmg_mult = 1.0
-            synergy_diff_bonus = 0
-            if skill is not None:
-                neg_effects = [
-                    ef for ef in defender.status_effects if any(v < 0 for v in ef.modifier.values())
-                ]
-                if skill.synergy_role == "detonate" and len(neg_effects) >= 1:
-                    synergy_dmg_mult = 1.5 + 0.2 * (len(neg_effects) - 1)
-                    synergy_diff_bonus = -8
-                    mp_refund = min(attacker.max_mp - attacker.mp, 4)
-                    attacker.mp += mp_refund
-                    synergy_triggered = {
-                        "role": "detonate",
-                        "label": f"连携引爆 ×{synergy_dmg_mult:.1f}",
-                        "mp_refund": mp_refund,
-                        "detail": f"引爆目标 {len(neg_effects)} 个减益印记，伤害×{synergy_dmg_mult:.1f}、难度-8、返还 {mp_refund} MP",
-                    }
-                elif (
-                    skill.synergy_role == "echo"
-                    and attacker.last_skill_id
-                    and attacker.last_skill_id != skill.skill_id
-                ):
-                    synergy_dmg_mult = 1.35
-                    # 刷新其他技能 1 回合冷却，让多技能轮转丝滑连招
-                    for other_sk in attacker.skills:
-                        if other_sk.skill_id != skill.skill_id and other_sk.current_cooldown > 0:
-                            other_sk.current_cooldown = max(0, other_sk.current_cooldown - 1)
-                    synergy_triggered = {
-                        "role": "echo",
-                        "label": "连携追击 ×1.35",
-                        "mp_refund": 0,
-                        "detail": "承接上回合技能：耗蓝减半、伤害+35%、其他技能冷却-1",
-                    }
+            # 委托纯规则计算进攻类技能连携收益（引爆 detonate / 追击 echo）
+            synergy_dmg_mult, synergy_diff_bonus, synergy_triggered = (
+                apply_offensive_skill_synergy(attacker, defender, skill)
+            )
 
             pierce = skill.pierce_tolerance if skill is not None else (attr_name == "intelligence")
             evasion_mod = 0 if pierce else self._compute_evasion_modifier(attacker, defender)
