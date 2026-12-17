@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -6,6 +7,7 @@ from typing import Any, Literal, TypedDict
 import uuid
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableLambda
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
@@ -197,9 +199,7 @@ def _compact_snapshot_for_narrator(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> list[str]:
-    """根据当前世界上下文与最新叙事，由 LLM 动态生成 3 条行动灵感"""
-    llm = _get_llm()
+def _build_suggestion_messages(snapshot: dict, recent_narrative: str = "") -> list[Any]:
     player = snapshot.get("player") or {}
     inv_items = [
         p["item"]["name"]
@@ -220,16 +220,36 @@ def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> l
         "inventory_items": inv_items,
         "recent_narrative": recent_narrative[-300:] if recent_narrative else "",
     }
-    resp = llm.bind(max_tokens=SUGGESTION_MAX_TOKENS).invoke(
-        [
-            SystemMessage(content=SUGGESTION_PROMPT),
-            HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
-        ]
-    )
-    parsed = _parse_json(extract_text_content(resp.content))
+    return [
+        SystemMessage(content=SUGGESTION_PROMPT),
+        HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+    ]
+
+
+def _parse_suggestion_list(raw_content: Any) -> list[str]:
+    parsed = _parse_json(extract_text_content(raw_content))
     if isinstance(parsed, list):
         return [str(x).strip() for x in parsed if str(x).strip()][:4]
     return []
+
+
+def generate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> list[str]:
+    """根据当前世界上下文与最新叙事，由 LLM 动态生成 3 条行动灵感（同步版本）"""
+    llm = _get_llm()
+    messages = _build_suggestion_messages(snapshot, recent_narrative)
+    resp = llm.bind(max_tokens=SUGGESTION_MAX_TOKENS).invoke(messages)
+    return _parse_suggestion_list(resp.content)
+
+
+async def agenerate_action_suggestions(snapshot: dict, recent_narrative: str = "") -> list[str]:
+    """根据当前世界上下文与最新叙事，由 LLM 异步生成 3 条行动灵感（非阻塞协程版本）"""
+    llm = _get_llm()
+    messages = _build_suggestion_messages(snapshot, recent_narrative)
+    resp = await asyncio.wait_for(
+        llm.bind(max_tokens=SUGGESTION_MAX_TOKENS).ainvoke(messages),
+        timeout=30.0,
+    )
+    return _parse_suggestion_list(resp.content)
 
 
 def _format_status_header(snapshot: dict) -> str:
@@ -312,9 +332,7 @@ def retrieve_rag_node(state: GameState) -> dict:
     }
 
 
-def plan_node(state: GameState) -> dict:
-    """由 LLM 把玩家的自由输入映射为确定性原子动作（带完整追踪、校验重试、降级与模型失败区分）"""
-    t0 = time.perf_counter()
+def _prepare_plan_context(state: GameState) -> tuple[dict, list, list, list, int, dict, list[Any]]:
     user_input = (state.get("active_input") or state.get("user_input") or "").strip()
     snapshot = service.get_snapshot()
     prior_steps = list(state.get("steps") or [])
@@ -360,6 +378,27 @@ def plan_node(state: GameState) -> dict:
         SystemMessage(content=PLANNER_PROMPT),
         HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
     ]
+    return snapshot, prior_steps, plan_attempts, validation_errors, retry_count, timings, messages
+
+
+def _build_repair_messages(messages: list[Any], first_err: Exception, raw_output: str) -> list[Any]:
+    return [
+        *messages,
+        HumanMessage(
+            content=(
+                f"你上一次输出不合法（错误：{first_err}，原输出：{raw_output[:200]}）。"
+                '请严格只返回一个合法 JSON 对象，不要包含任何多余文字或代码块；若无法确定则返回 {"type": "wait"}。'
+            )
+        ),
+    ]
+
+
+def plan_node(state: GameState) -> dict:
+    """由 LLM 把玩家的自由输入映射为确定性原子动作（同步版本，供单测与离线评估使用）"""
+    t0 = time.perf_counter()
+    snapshot, prior_steps, plan_attempts, validation_errors, retry_count, timings, messages = (
+        _prepare_plan_context(state)
+    )
 
     action: dict[str, Any] = {"type": "wait"}
     raw_output = ""
@@ -409,15 +448,7 @@ def plan_node(state: GameState) -> dict:
         repair_finish_reason = None
         try:
             repair_resp = llm.bind(max_tokens=PLANNER_MAX_TOKENS).invoke(
-                [
-                    *messages,
-                    HumanMessage(
-                        content=(
-                            f"你上一次输出不合法（错误：{first_err}，原输出：{raw_output[:200]}）。"
-                            '请严格只返回一个合法 JSON 对象，不要包含任何多余文字或代码块；若无法确定则返回 {"type": "wait"}。'
-                        )
-                    ),
-                ]
+                _build_repair_messages(messages, first_err, raw_output)
             )
             repair_finish_reason = (getattr(repair_resp, "response_metadata", None) or {}).get("finish_reason")
             repair_raw = extract_text_content(repair_resp.content)
@@ -487,6 +518,147 @@ def plan_node(state: GameState) -> dict:
             }
         )
         logger.error("plan_node 调用 LLM 异常: %s", llm_err)
+
+    timings["plan_ms"] = int(timings.get("plan_ms", 0)) + int((time.perf_counter() - t0) * 1000)
+    return {
+        "action": action,
+        "snapshot": snapshot,
+        "plan_attempts": plan_attempts,
+        "validation_errors": validation_errors,
+        "retry_count": retry_count,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+        "status": status,
+        "model_error_message": model_error_message,
+        "timings_ms": timings,
+    }
+
+
+async def aplan_node(state: GameState) -> dict:
+    """由 LLM 异步规划动作（原生 ainvoke 协程版本，供 SSE astream 使用）"""
+    t0 = time.perf_counter()
+    snapshot, prior_steps, plan_attempts, validation_errors, retry_count, timings, messages = (
+        _prepare_plan_context(state)
+    )
+
+    action: dict[str, Any] = {"type": "wait"}
+    raw_output = ""
+    fallback_used = False
+    fallback_reason: str | None = None
+    status = state.get("status") or "ok"
+    model_error_message: str | None = None
+
+    first_finish_reason = None
+    try:
+        llm = _get_llm()
+        resp = await llm.bind(max_tokens=PLANNER_MAX_TOKENS).ainvoke(messages)
+        first_finish_reason = (getattr(resp, "response_metadata", None) or {}).get("finish_reason")
+        raw_output = extract_text_content(resp.content)
+        action = _validate_planned_action(raw_output)
+        if action.get("type") == "wait":
+            fallback_reason = "wait_intent"
+        plan_attempts.append(
+            {
+                "step": len(prior_steps) + 1,
+                "attempt": 1,
+                "raw_output": raw_output[:400],
+                "parsed_action": action,
+                "ok": True,
+            }
+        )
+    except (json.JSONDecodeError, ValidationError, ValueError) as first_err:
+        err_msg = str(first_err)
+        validation_errors.append(err_msg)
+        retry_count += 1
+        plan_attempts.append(
+            {
+                "step": len(prior_steps) + 1,
+                "attempt": 1,
+                "raw_output": raw_output[:400],
+                "error": err_msg,
+                "ok": False,
+            }
+        )
+        logger.warning(
+            "aplan_node 首次输出解析失败，尝试自动修复重试: %s (finish_reason=%s, raw=%r)",
+            first_err,
+            first_finish_reason,
+            raw_output[:120],
+        )
+        repair_raw = ""
+        repair_finish_reason = None
+        try:
+            repair_resp = await llm.bind(max_tokens=PLANNER_MAX_TOKENS).ainvoke(
+                _build_repair_messages(messages, first_err, raw_output)
+            )
+            repair_finish_reason = (getattr(repair_resp, "response_metadata", None) or {}).get("finish_reason")
+            repair_raw = extract_text_content(repair_resp.content)
+            action = _validate_planned_action(repair_raw)
+            if action.get("type") == "wait":
+                fallback_reason = "wait_intent"
+            plan_attempts.append(
+                {
+                    "step": len(prior_steps) + 1,
+                    "attempt": 2,
+                    "raw_output": repair_raw[:400],
+                    "parsed_action": action,
+                    "ok": True,
+                }
+            )
+        except (json.JSONDecodeError, ValidationError, ValueError) as second_err:
+            err2 = str(second_err)
+            validation_errors.append(err2)
+            fallback_used = True
+            fallback_reason = "validation_fallback"
+            status = "degraded_fallback"
+            action = {"type": "wait"}
+            plan_attempts.append(
+                {
+                    "step": len(prior_steps) + 1,
+                    "attempt": 2,
+                    "raw_output": repair_raw[:400],
+                    "error": err2,
+                    "fallback": "wait",
+                    "ok": False,
+                }
+            )
+            logger.warning(
+                "aplan_node 重试校验仍失败，安全降级为 wait 动作: %s (finish_reason=%s, raw=%r)",
+                second_err,
+                repair_finish_reason,
+                repair_raw[:120],
+            )
+        except Exception as llm_retry_err:
+            err2 = str(llm_retry_err)
+            fallback_used = True
+            fallback_reason = "model_error"
+            status = "model_error"
+            model_error_message = f"模型调用失败：{err2}"
+            action = {"type": "wait"}
+            plan_attempts.append(
+                {
+                    "step": len(prior_steps) + 1,
+                    "attempt": 2,
+                    "error": err2,
+                    "ok": False,
+                }
+            )
+    except Exception as llm_err:
+        err_msg = str(llm_err)
+        fallback_used = True
+        fallback_reason = "model_error"
+        status = "model_error"
+        model_error_message = f"模型调用失败：{err_msg}"
+        action = {"type": "wait"}
+        plan_attempts.append(
+            {
+                "step": len(prior_steps) + 1,
+                "attempt": 1,
+                "error": err_msg,
+                "ok": False,
+            }
+        )
+        logger.error("aplan_node 调用 LLM 异常: %s", llm_err)
 
     timings["plan_ms"] = int(timings.get("plan_ms", 0)) + int((time.perf_counter() - t0) * 1000)
     return {
@@ -794,32 +966,23 @@ def _build_and_persist_trace(state: GameState, narrate_ms: int) -> dict[str, Any
     return trace
 
 
-def narrate_node(state: GameState) -> dict:
-    """由 LLM 结合世界观 + RAG 检索资料 + 真实裁决结果流式生成叙事，并落盘 Agent 追踪"""
-    t0 = time.perf_counter()
+def _prepare_narrate_inputs(state: GameState) -> tuple[dict, str, str | None, list[Any] | None]:
     snapshot = state["snapshot"]
     header = _format_status_header(snapshot)
 
-    # 若规划器阶段模型调用失败，直接向玩家明确反馈
     if state.get("fallback_reason") == "model_error":
         err_story = (
             f"【模型调用失败】{state.get('model_error_message') or '无法连接大语言模型'}。"
             "本次未执行任何游戏动作，请检查模型配置或稍后重试。"
         )
-        _emit_stream({"type": "narrative_delta", "delta": err_story})
-        trace = _build_and_persist_trace(state, int((time.perf_counter() - t0) * 1000))
-        _emit_stream({"type": "agent_trace", "trace": trace})
-        return {"reply": f"{header}\n---\n{err_story}", "trace": trace}
+        return snapshot, header, err_story, None
 
     if state.get("fallback_reason") == "validation_fallback":
         degraded_story = (
             "【规划降级提示】模型未能输出合法动作指令，系统已安全降级为原地观察（未消耗状态），"
             "请换一种更明确的说法重试。"
         )
-        _emit_stream({"type": "narrative_delta", "delta": degraded_story})
-        trace = _build_and_persist_trace(state, int((time.perf_counter() - t0) * 1000))
-        _emit_stream({"type": "agent_trace", "trace": trace})
-        return {"reply": f"{header}\n---\n{degraded_story}", "trace": trace}
+        return snapshot, header, degraded_story, None
 
     world_meta = snapshot.get("world_meta") or {}
     base_narrator_prompt = get_active_narrator_prompt()
@@ -842,16 +1005,52 @@ def narrate_node(state: GameState) -> dict:
         "pending_confirmation": state.get("pending_confirmation"),
         "snapshot": _compact_snapshot_for_narrator(snapshot),
     }
+    messages = [
+        SystemMessage(content=dynamic_system_prompt),
+        HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+    ]
+    return snapshot, header, None, messages
+
+
+def _finalize_narrate(
+    state: GameState,
+    snapshot: dict,
+    header: str,
+    story: str,
+    t0: float,
+    *,
+    extract_facts: bool = True,
+) -> dict:
+    if extract_facts:
+        try:
+            extract_and_store_turn_facts(
+                store,
+                action=state.get("action"),
+                result=state.get("result"),
+                snapshot=snapshot,
+                story=story,
+            )
+        except Exception as mem_err:
+            logger.warning("提炼 memory_facts 失败（已忽略）: %s", mem_err)
+
+    trace = _build_and_persist_trace(state, int((time.perf_counter() - t0) * 1000))
+    _emit_stream({"type": "agent_trace", "trace": trace})
+    return {"reply": f"{header}\n---\n{story}", "trace": trace}
+
+
+def narrate_node(state: GameState) -> dict:
+    """由 LLM 结合世界观 + RAG 检索资料 + 真实裁决结果流式生成叙事（同步版本）"""
+    t0 = time.perf_counter()
+    snapshot, header, short_circuit_story, messages = _prepare_narrate_inputs(state)
+    if short_circuit_story is not None or messages is None:
+        story = short_circuit_story or ""
+        _emit_stream({"type": "narrative_delta", "delta": story})
+        return _finalize_narrate(state, snapshot, header, story, t0, extract_facts=False)
 
     chunks: list[str] = []
     try:
         llm = _get_llm()
-        for chunk in llm.bind(max_tokens=NARRATOR_MAX_TOKENS).stream(
-            [
-                SystemMessage(content=dynamic_system_prompt),
-                HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
-            ]
-        ):
+        for chunk in llm.bind(max_tokens=NARRATOR_MAX_TOKENS).stream(messages):
             delta = extract_text_content(chunk.content)
             if delta:
                 chunks.append(delta)
@@ -863,29 +1062,42 @@ def narrate_node(state: GameState) -> dict:
         story = f"【叙事模型调用失败，但规则结算已完成】{step_summaries or '本回合动作已落库'}（错误：{narr_err}）。"
         _emit_stream({"type": "narrative_delta", "delta": story})
 
-    # 回合结束后确定性提炼高信噪比长期事实记忆（零额外 LLM 延迟，异常不影响叙事返回）
-    try:
-        extract_and_store_turn_facts(
-            store,
-            action=state.get("action"),
-            result=state.get("result"),
-            snapshot=snapshot,
-            story=story,
-        )
-    except Exception as mem_err:
-        logger.warning("提炼 memory_facts 失败（已忽略）: %s", mem_err)
+    return _finalize_narrate(state, snapshot, header, story, t0)
 
-    trace = _build_and_persist_trace(state, int((time.perf_counter() - t0) * 1000))
-    _emit_stream({"type": "agent_trace", "trace": trace})
-    return {"reply": f"{header}\n---\n{story}", "trace": trace}
+
+async def anarrate_node(state: GameState) -> dict:
+    """由 LLM 异步流式生成叙事（原生 astream 协程版本，支持断连取消与非阻塞 SSE 推送）"""
+    t0 = time.perf_counter()
+    snapshot, header, short_circuit_story, messages = _prepare_narrate_inputs(state)
+    if short_circuit_story is not None or messages is None:
+        story = short_circuit_story or ""
+        _emit_stream({"type": "narrative_delta", "delta": story})
+        return _finalize_narrate(state, snapshot, header, story, t0, extract_facts=False)
+
+    chunks: list[str] = []
+    try:
+        llm = _get_llm()
+        async for chunk in llm.bind(max_tokens=NARRATOR_MAX_TOKENS).astream(messages):
+            delta = extract_text_content(chunk.content)
+            if delta:
+                chunks.append(delta)
+                _emit_stream({"type": "narrative_delta", "delta": delta})
+        story = "".join(chunks).strip()
+    except Exception as narr_err:
+        logger.error("anarrate_node 调用 LLM 失败: %s", narr_err)
+        step_summaries = "；".join(s.get("summary", "") for s in (state.get("steps") or []) if s.get("summary"))
+        story = f"【叙事模型调用失败，但规则结算已完成】{step_summaries or '本回合动作已落库'}（错误：{narr_err}）。"
+        _emit_stream({"type": "narrative_delta", "delta": story})
+
+    return _finalize_narrate(state, snapshot, header, story, t0)
 
 
 builder = StateGraph(GameState)
 builder.add_node("retrieve_rag", retrieve_rag_node)
-builder.add_node("plan", plan_node)
+builder.add_node("plan", RunnableLambda(plan_node, afunc=aplan_node))
 builder.add_node("execute", execute_node)
 builder.add_node("evaluate_next", evaluate_next_node)
-builder.add_node("narrate", narrate_node)
+builder.add_node("narrate", RunnableLambda(narrate_node, afunc=anarrate_node))
 
 builder.add_edge(START, "retrieve_rag")
 builder.add_edge("retrieve_rag", "plan")

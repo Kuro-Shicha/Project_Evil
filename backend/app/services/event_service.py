@@ -1,4 +1,8 @@
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 import random
+import threading
+import time
 from typing import Any
 import uuid
 
@@ -33,8 +37,204 @@ from app.services.rules.node_rules import (
     fallback_relic_items as _rule_fallback_relic_items,
 )
 
+_NODE_PREFETCH_TTL_SECONDS = 1800.0
+_MAX_PREFETCH_NEIGHBORS = 3
+
+
+@dataclass
+class _NodeRenderPrefetch:
+    """相邻未访问节点后台预渲染缓存条目"""
+
+    future: Future[dict[str, str]]
+    encounter_scenario: dict[str, Any] | None = None
+    created_at: float = field(default_factory=time.monotonic)
+
+
 class EventMixin:
     """节点随机事件准备、奖励骰与结构化遭遇选择模块"""
+
+    def _ensure_node_render_runtime(
+        self,
+    ) -> tuple[ThreadPoolExecutor, threading.Lock, dict[tuple[str, str], _NodeRenderPrefetch]]:
+        executor = getattr(self, "_reward_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="combat-reward")
+            self._reward_executor = executor
+        lock = getattr(self, "_node_render_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._node_render_lock = lock
+        cache = getattr(self, "_node_render_cache", None)
+        if cache is None:
+            cache = {}
+            self._node_render_cache = cache
+        return executor, lock, cache
+
+    def _clear_node_render_cache(self, cache_key: tuple[str, str] | None = None) -> None:
+        _, lock, cache = self._ensure_node_render_runtime()
+        with lock:
+            if cache_key is None:
+                cache.clear()
+            else:
+                cache.pop(cache_key, None)
+
+    def _pop_node_render_prefetch(
+        self, world_id: str, node_id: str
+    ) -> _NodeRenderPrefetch | None:
+        _, lock, cache = self._ensure_node_render_runtime()
+        with lock:
+            entry = cache.pop((world_id, node_id), None)
+        if entry is None:
+            return None
+        if (time.monotonic() - entry.created_at) >= _NODE_PREFETCH_TTL_SECONDS:
+            return None
+        return entry
+
+    @staticmethod
+    def _resolve_node_event_type(node: MapNode) -> EventType:
+        if node.is_boss_node or node.special_tag == "ambush" or node.node_type == NodeType.COMBAT:
+            return EventType.COMBAT
+        if node.node_type == NodeType.TOWN:
+            return EventType.REST
+        if node.node_type == NodeType.SHOP:
+            return EventType.SHOP
+        if node.node_type == NodeType.TREASURE:
+            return EventType.TREASURE
+        return EventType.ENCOUNTER
+
+    def _render_node_via_llm_safe(
+        self,
+        *,
+        world_meta: dict[str, Any],
+        genre: str,
+        node: MapNode,
+        chosen_type: EventType,
+        prev_node_name: str | None,
+        existing_enemy_names: list[str],
+        need_enemy_name: bool,
+        scenario_title: str | None = None,
+        scenario_description: str | None = None,
+        scenario_choices: list[str] | None = None,
+    ) -> dict[str, str]:
+        """无副作用执行 RAG 检索与节点剧情 LLM 渲染，供后台预渲染与同步兜底共用"""
+        if self.llm_provider is None:
+            return {}
+        try:
+            rag_context: list[str] = []
+            store_ref = getattr(self, "store", None)
+            if store_ref is not None:
+                rag_query = " ".join(
+                    part
+                    for part in [
+                        str((world_meta or {}).get("title") or ""),
+                        genre,
+                        prev_node_name or "",
+                        node.node_type.value,
+                        chosen_type.value,
+                        "首领" if node.is_boss_node else "",
+                    ]
+                    if part
+                )
+                hits = retrieve_game_context(
+                    store_ref,
+                    query=rag_query,
+                    world_meta=world_meta or {"genre": genre},
+                    top_k=3,
+                    scope="gm",
+                    current_node_id=node.node_id,
+                )
+                rag_context = [
+                    f"[{h['source_label']}] {h['content'][:180]}"
+                    for h in hits
+                ]
+            llm = self.llm_provider()
+            return render_node_content_via_llm(
+                llm,
+                world_meta=world_meta or {"genre": genre},
+                node=node,
+                event_type=chosen_type,
+                prev_node_name=prev_node_name,
+                existing_enemy_names=existing_enemy_names,
+                need_enemy_name=need_enemy_name,
+                rag_context=rag_context,
+                scenario_title=scenario_title,
+                scenario_description=scenario_description,
+                scenario_choices=scenario_choices,
+            )
+        except Exception:
+            return {}
+
+    def prefetch_neighbor_nodes(
+        self,
+        *,
+        world_meta: dict[str, Any],
+        current_node: MapNode,
+        neighbor_nodes: list[MapNode],
+        all_entities: dict[str, Entity],
+        genre: str = "暗黑奇幻",
+    ) -> None:
+        """在后台线程池异步预渲染当前节点的相邻未访问节点剧情（完全在 self._lock 之外运行）"""
+        if self.llm_provider is None or not neighbor_nodes:
+            return
+        world_id = str((world_meta or {}).get("world_id") or "default")
+        executor, lock, cache = self._ensure_node_render_runtime()
+        meta_copy = dict(world_meta or {"genre": genre})
+        now = time.monotonic()
+
+        submitted = 0
+        for nb in neighbor_nodes:
+            if submitted >= _MAX_PREFETCH_NEIGHBORS:
+                break
+            if nb.visited or nb.content_generated or nb.active_event is not None or nb.event_resolved:
+                continue
+            cache_key = (world_id, nb.node_id)
+            with lock:
+                existing = cache.get(cache_key)
+                if existing is not None and (now - existing.created_at) < _NODE_PREFETCH_TTL_SECONDS:
+                    continue
+
+            chosen_type = self._resolve_node_event_type(nb)
+            alive_preset = [
+                eid for eid in nb.enemy_ids if eid in all_entities and all_entities[eid].is_alive
+            ]
+            existing_enemy_names = (
+                [all_entities[eid].name for eid in alive_preset]
+                if chosen_type == EventType.COMBAT
+                else []
+            )
+            need_enemy_name = chosen_type == EventType.COMBAT and not alive_preset
+
+            scenario: dict[str, Any] | None = None
+            sc_title: str | None = None
+            sc_desc: str | None = None
+            sc_choices: list[str] | None = None
+            if chosen_type == EventType.ENCOUNTER:
+                scenario = random.choice(ENCOUNTER_SCENARIOS)
+                sc_title = scenario["title"]
+                sc_desc = scenario["description"]
+                sc_choices = [f"{c['label']}：{c['description']}" for c in scenario["choices"]]
+
+            node_copy = nb.model_copy(deep=True)
+            fut = executor.submit(
+                self._render_node_via_llm_safe,
+                world_meta=meta_copy,
+                genre=genre,
+                node=node_copy,
+                chosen_type=chosen_type,
+                prev_node_name=current_node.node_name,
+                existing_enemy_names=existing_enemy_names,
+                need_enemy_name=need_enemy_name,
+                scenario_title=sc_title,
+                scenario_description=sc_desc,
+                scenario_choices=sc_choices,
+            )
+            with lock:
+                cache[cache_key] = _NodeRenderPrefetch(
+                    future=fut,
+                    encounter_scenario=scenario,
+                    created_at=now,
+                )
+            submitted += 1
 
     @staticmethod
     def _build_random_enemy(
@@ -58,22 +258,23 @@ class EventMixin:
         alive_preset = [
             eid for eid in node.enemy_ids if eid in all_entities and all_entities[eid].is_alive
         ]
-        if node.is_boss_node or node.special_tag == "ambush" or node.node_type == NodeType.COMBAT:
-            chosen_type = EventType.COMBAT
-        elif node.node_type == NodeType.TOWN:
-            chosen_type = EventType.REST
-        elif node.node_type == NodeType.SHOP:
-            chosen_type = EventType.SHOP
-        elif node.node_type == NodeType.TREASURE:
-            chosen_type = EventType.TREASURE
-        else:
-            chosen_type = EventType.ENCOUNTER
+        chosen_type = self._resolve_node_event_type(node)
+        world_id = str((world_meta or {}).get("world_id") or "default")
+        prefetched = (
+            self._pop_node_render_prefetch(world_id, node.node_id)
+            if not node.content_generated
+            else None
+        )
 
         choices: list[EventChoice] = []
         shop_offers: list[ShopOffer] = []
         treasure_choices: list[Item] = []
         if chosen_type == EventType.ENCOUNTER:
-            scenario = random.choice(ENCOUNTER_SCENARIOS)
+            scenario = (
+                prefetched.encounter_scenario
+                if (prefetched is not None and prefetched.encounter_scenario is not None)
+                else random.choice(ENCOUNTER_SCENARIOS)
+            )
             title = scenario["title"]
             desc = scenario["description"]
             choices = [EventChoice.model_validate(c) for c in scenario["choices"]]
@@ -120,53 +321,26 @@ class EventMixin:
 
         if not node.content_generated:
             rendered: dict[str, str] = {}
-            if self.llm_provider is not None:
+            if prefetched is not None:
                 try:
-                    rag_context: list[str] = []
-                    store_ref = getattr(self, "store", None)
-                    if store_ref is not None:
-                        rag_query = " ".join(
-                            part
-                            for part in [
-                                str((world_meta or {}).get("title") or ""),
-                                genre,
-                                prev_node_name or "",
-                                node.node_type.value,
-                                chosen_type.value,
-                                "首领" if node.is_boss_node else "",
-                            ]
-                            if part
-                        )
-                        hits = retrieve_game_context(
-                            store_ref,
-                            query=rag_query,
-                            world_meta=world_meta or {"genre": genre},
-                            top_k=3,
-                            scope="gm",
-                            current_node_id=node.node_id,
-                        )
-                        rag_context = [
-                            f"[{h['source_label']}] {h['content'][:180]}"
-                            for h in hits
-                        ]
-                    llm = self.llm_provider()
-                    rendered = render_node_content_via_llm(
-                        llm,
-                        world_meta=world_meta or {"genre": genre},
-                        node=node,
-                        event_type=chosen_type,
-                        prev_node_name=prev_node_name,
-                        existing_enemy_names=existing_enemy_names,
-                        need_enemy_name=spawned_enemy is not None,
-                        rag_context=rag_context,
-                        scenario_title=title if chosen_type == EventType.ENCOUNTER else None,
-                        scenario_description=desc if chosen_type == EventType.ENCOUNTER else None,
-                        scenario_choices=[f"{c.label}：{c.description}" for c in choices]
-                        if chosen_type == EventType.ENCOUNTER
-                        else None,
-                    )
+                    rendered = prefetched.future.result() or {}
                 except Exception:
                     rendered = {}
+            elif self.llm_provider is not None:
+                rendered = self._render_node_via_llm_safe(
+                    world_meta=world_meta or {"genre": genre},
+                    genre=genre,
+                    node=node,
+                    chosen_type=chosen_type,
+                    prev_node_name=prev_node_name,
+                    existing_enemy_names=existing_enemy_names,
+                    need_enemy_name=spawned_enemy is not None,
+                    scenario_title=title if chosen_type == EventType.ENCOUNTER else None,
+                    scenario_description=desc if chosen_type == EventType.ENCOUNTER else None,
+                    scenario_choices=[f"{c.label}：{c.description}" for c in choices]
+                    if chosen_type == EventType.ENCOUNTER
+                    else None,
+                )
 
             avoid_names: set[str] = set()
             if prev_node_name:
