@@ -468,12 +468,15 @@ export const useGameStore = defineStore('game', () => {
     stateChanges: TurnResultPayload['state_changes']
   } | null>(null)
 
-  // 共享拖拽状态：支持从战利品弹窗拖入背包格子 + 拖拽中按 R 键四向 90° 旋转
+  // 共享拖拽状态：基于 Pointer Events 支持从战利品/背包跨网格拖拽 + 拖拽中按 R 键四向 90° 旋转
   const draggingItem = ref<{
     source: 'loot' | 'inventory'
     item: Item
     rotated: boolean
     rotation: number
+    pointerX: number
+    pointerY: number
+    cellSize: number
   } | null>(null)
 
   const activeLLM = computed(
@@ -600,7 +603,15 @@ export const useGameStore = defineStore('game', () => {
   // ---------- 塔科夫物品栏 & 战利品 ----------
 
   function setDragging(
-    payload: { source: 'loot' | 'inventory'; item: Item; rotated?: boolean; rotation?: number } | null,
+    payload: {
+      source: 'loot' | 'inventory'
+      item: Item
+      rotated?: boolean
+      rotation?: number
+      pointerX?: number
+      pointerY?: number
+      cellSize?: number
+    } | null,
   ) {
     if (!payload) {
       draggingItem.value = null
@@ -617,8 +628,21 @@ export const useGameStore = defineStore('game', () => {
       item: payload.item,
       rotation: rot,
       rotated: rot % 2 === 1,
+      pointerX: payload.pointerX ?? 0,
+      pointerY: payload.pointerY ?? 0,
+      cellSize: payload.cellSize ?? 44,
     }
     inventoryError.value = null
+  }
+
+  function updateDraggingPointer(pointerX: number, pointerY: number) {
+    if (draggingItem.value) {
+      draggingItem.value = {
+        ...draggingItem.value,
+        pointerX,
+        pointerY,
+      }
+    }
   }
 
   function toggleDraggingRotate() {
@@ -1006,6 +1030,7 @@ export const useGameStore = defineStore('game', () => {
     switchLLM,
     removeLLM,
     setDragging,
+    updateDraggingPointer,
     toggleDraggingRotate,
     dropItemToGrid,
     rotatePlacedItem,

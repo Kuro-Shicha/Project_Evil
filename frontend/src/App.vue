@@ -13,6 +13,7 @@ import {
 import { computed, onMounted, ref, watch } from 'vue'
 import CharacterPanel from './components/CharacterPanel.vue'
 import CombatArena from './components/CombatArena.vue'
+import InventoryDragGhost from './components/InventoryDragGhost.vue'
 import LootModal from './components/LootModal.vue'
 import NarrativeFeed from './components/NarrativeFeed.vue'
 import PhaserStage from './components/PhaserStage.vue'
@@ -258,6 +259,7 @@ onMounted(() => {
     </div>
 
     <LootModal />
+    <InventoryDragGhost />
     <SkillRewardModal />
     <SettlementModal
       :open="showSettlement"
