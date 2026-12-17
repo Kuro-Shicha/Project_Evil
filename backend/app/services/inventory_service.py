@@ -19,6 +19,34 @@ class InventoryMixin:
             k=count,
         )
 
+    def _generate_loot_items_only(
+        self,
+        world_meta: dict[str, Any],
+        fortune_value: int,
+        count: int,
+        context: str,
+    ) -> tuple[list[Item], str | None]:
+        """无副作用地调用 LLM 生成战利品列表（不写库、不改状态），供后台预生成与并发结算复用"""
+        if self.llm_provider is None or count <= 0:
+            return [], None
+        try:
+            rarities = self._roll_rarities(fortune_value, count=count)
+            llm = self.llm_provider()
+            items = generate_items_via_llm(
+                llm=llm,
+                world_meta=world_meta,
+                context=context,
+                rarities=rarities,
+            )
+            return items, None
+        except Exception as err:
+            return [], f"战利品生成失败（已安全跳过）：{err}"
+
+    def _persist_loot_items(self, world_id: str, items: list[Item]) -> None:
+        """将确认发放给玩家的战利品持久化到 item_catalog 表"""
+        for item in items:
+            self.store.save_catalog_item(world_id, item.model_dump(mode="json"))
+
     def _safe_generate_loot(
         self,
         world: dict[str, Any],
@@ -26,17 +54,18 @@ class InventoryMixin:
         count: int,
         context: str,
     ) -> tuple[list[Item], str | None]:
-        """容错调用 LLM 生成战利品：失败时安全降级为空列表，不阻断核心确定性事务"""
-        try:
-            items = self._generate_and_persist_loot(
-                world=world,
-                fortune_value=fortune_value,
-                count=count,
-                context=context,
-            )
-            return items, None
-        except Exception as err:
-            return [], f"战利品生成失败（已安全跳过）：{err}"
+        """容错调用 LLM 生成战利品并持久化：失败时安全降级为空列表，不阻断核心确定性事务"""
+        world_meta = world.get("meta") or {}
+        world_id = world_meta.get("world_id", "default")
+        items, err = self._generate_loot_items_only(
+            world_meta=world_meta,
+            fortune_value=fortune_value,
+            count=count,
+            context=context,
+        )
+        if items:
+            self._persist_loot_items(world_id, items)
+        return items, err
 
     def _generate_and_persist_loot(
         self,
@@ -60,8 +89,7 @@ class InventoryMixin:
             context=context,
             rarities=rarities,
         )
-        for item in items:
-            self.store.save_catalog_item(world_id, item.model_dump(mode="json"))
+        self._persist_loot_items(world_id, items)
         return items
 
     @staticmethod

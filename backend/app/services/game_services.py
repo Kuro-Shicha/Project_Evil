@@ -176,6 +176,7 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
         player_bio: str = "",
     ) -> dict:
         """从世界观配置初始化全新一局游戏（支持玩家自定义地图层数、每层节点数、节点权重与敌人强度）"""
+        self._clear_combat_reward_cache()
         with self._lock:
             tpl = load_world_template(world_id)
             alloc = allocation or dict(DEFAULT_ALLOCATION)
@@ -493,10 +494,30 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 events=events_to_append,
             )
 
-            return {
+            prefetch_enemies: list[Entity] = []
+            if (
+                triggered_event is not None
+                and triggered_event.event_type == EventType.COMBAT
+                and not target_node.event_resolved
+                and not target_node.is_boss_node
+            ):
+                prefetch_enemies = list(self._load_node_enemies(target_node).values())
+
+            result_payload = {
                 "version": new_version,
                 "action_count": new_action_count,
                 "current_node": target_node.model_dump(mode="json"),
                 "triggered_event": triggered_event.model_dump(mode="json") if triggered_event else None,
                 "bonus_dice_event": bonus_dice_event,
             }
+
+        # 释放全局锁后在后台线程异步预生成战斗奖励，避免胜利结算时阻塞等待 LLM
+        if prefetch_enemies:
+            self.prefetch_combat_rewards(
+                world_meta=world_meta,
+                node=target_node,
+                player=player,
+                enemies=prefetch_enemies,
+            )
+
+        return result_payload

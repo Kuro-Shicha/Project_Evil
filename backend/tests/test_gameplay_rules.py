@@ -1289,3 +1289,184 @@ def test_skill_cooldown_and_synergy_combo_detonate_and_echo(tmp_path: Path):
     # sk_det 原本 cd=2，被 echo 减 1 + 回合结束 tick 1 -> 直接清零就绪！
     assert det_after.current_cooldown == 0
     store.engine.dispose()
+
+
+def test_item_icon_type_mapping_and_legacy_compat():
+    """验证方案 2：item_generator 通过简短 icon_type 枚举直接映射本地 8×8 像素图标库，无需 LLM 输出 64 字符矩阵"""
+    from app.core.item_generator import _sanitize_item
+    from app.core.pixel_icons import ICON_TYPES, sanitize_icon
+
+    assert {"blade", "shield", "staff", "gem", "scroll", "armor", "ring", "boot"}.issubset(set(ICON_TYPES))
+    shield_icon = sanitize_icon(None, name="未知物件", icon_type="shield")
+    assert len(shield_icon) == 8 and all(len(row) == 8 for row in shield_icon)
+    assert shield_icon == sanitize_icon("shield", name="未知物件")
+
+    item = _sanitize_item(
+        {
+            "name": "裂纹圆盾",
+            "description": "边缘卷刃的硬木铁箍圆盾。",
+            "rarity": "rare",
+            "shape": [[1, 1], [1, 1]],
+            "modifiers": {"tolerance": 6},
+            "icon_type": "shield",
+        },
+        forced_rarity="rare",
+    )
+    assert item.icon == shield_icon
+
+
+def test_combat_reward_prefetch_and_concurrent_settlement(tmp_path: Path):
+    """验证方案 1 + 3：进入战斗后台预生成命中后零等待且不重复调 LLM；未命中时战利品与技能并发生成"""
+    import time
+    from app.core.models import Item, Skill
+
+    store, svc = _make_service(tmp_path)
+    svc.llm_provider = lambda: object()
+    svc.init_world(world_id="dark_forest", use_random_map=False)
+
+    nodes = store.list_nodes()
+    combat_node = next(n for n in nodes if n.node_type == NodeType.COMBAT and not n.is_boss_node)
+    enemy_id = combat_node.enemy_ids[0]
+    enemy = store.get_entity(enemy_id)
+    assert enemy is not None
+    enemy.hp = 1
+    enemy.max_hp = 20
+    store.save_entity(enemy)
+
+    combat_node.active_event = NodeEvent(
+        event_id="evt_prefetch",
+        event_type=EventType.COMBAT,
+        title="伏击",
+        description="测试预生成",
+    )
+    combat_node.event_resolved = False
+    store.save_node(combat_node)
+    world = store.get_world()
+    assert world is not None
+    store.commit_turn(
+        version=world["version"] + 1,
+        action_count=world["action_count"],
+        current_node_id=combat_node.node_id,
+        expected_version=world["version"],
+    )
+
+    loot_calls = 0
+    skill_calls = 0
+
+    def fake_loot(world_meta, fortune_value, count, context):
+        nonlocal loot_calls
+        loot_calls += 1
+        time.sleep(0.15)
+        items = [
+            Item(
+                item_id=f"pf_item_{loot_calls}_{idx}",
+                name=f"测试战利品{idx}",
+                description="预生成测试",
+                rarity="common",
+                width=1,
+                height=1,
+                shape=[[1]],
+                modifiers={"strength": 2},
+            )
+            for idx in range(count)
+        ]
+        return items, None
+
+    def fake_skill(*, owned_roles, existing_names, world_meta, node_name, killed_names):
+        nonlocal skill_calls
+        skill_calls += 1
+        time.sleep(0.15)
+        return [
+            Skill(
+                skill_id=f"pf_sk_{skill_calls}",
+                name=f"预生成斩击{skill_calls}",
+                description="测试技能",
+                attr_name="strength",
+                mp_cost=8,
+                target_type="enemy",
+                effect_type="damage",
+                damage_bonus=4,
+            )
+        ]
+
+    svc._generate_loot_items_only = fake_loot  # type: ignore[method-assign]
+    svc._build_combat_skill_choices = fake_skill  # type: ignore[method-assign]
+
+    player = store.get_entity("player_1")
+    assert player is not None
+    player.skills = []  # 未满 2 技能确保 100% 触发技能三选一
+    store.save_entity(player)
+
+    # 1. 触发后台预生成并等待后台线程完成
+    world_now = store.get_world()
+    assert world_now is not None
+    svc.prefetch_combat_rewards(
+        world_meta=world_now["meta"],
+        node=combat_node,
+        player=player,
+        enemies=[enemy],
+    )
+    time.sleep(0.25)
+    assert loot_calls == 1
+    assert skill_calls == 1
+
+    # 2. 击杀结算应直接命中缓存（不重复调用 LLM，耗时远小于 0.15s）
+    t0 = time.monotonic()
+    with patch(
+        "app.services.game_services.roll_check",
+        return_value={
+            "attr_value": 60,
+            "difficulty": 0,
+            "base_roll": 5,
+            "extra_dice": [],
+            "extra_rolls": [],
+            "combos": [],
+            "combo_bonus": 0,
+            "final_value": 5,
+            "outcome": CheckOutcome.SUCCESS,
+        },
+    ):
+        res = svc.attack("player_1", enemy_id, attr_name="strength")
+    elapsed_cached = time.monotonic() - t0
+
+    assert res["combat_ended"] is True
+    assert len(res["dropped_loot"]) == 2
+    assert loot_calls == 1
+    assert skill_calls == 1
+    assert elapsed_cached < 0.12
+    p_after = store.get_entity("player_1")
+    assert p_after is not None
+    assert len(p_after.skill_reward_choices) == 1
+
+    # 3. 缓存未命中时，战利品与技能应并发执行（两个各 0.15s，总耗时应 < 0.28s）
+    enemy.hp = 1
+    enemy.is_alive = True
+    store.save_entity(enemy)
+    combat_node.event_resolved = False
+    combat_node.active_event.resolved = False
+    store.save_node(combat_node)
+    svc._clear_combat_reward_cache()
+
+    t1 = time.monotonic()
+    with patch(
+        "app.services.game_services.roll_check",
+        return_value={
+            "attr_value": 60,
+            "difficulty": 0,
+            "base_roll": 5,
+            "extra_dice": [],
+            "extra_rolls": [],
+            "combos": [],
+            "combo_bonus": 0,
+            "final_value": 5,
+            "outcome": CheckOutcome.SUCCESS,
+        },
+    ):
+        res2 = svc.attack("player_1", enemy_id, attr_name="strength")
+    elapsed_concurrent = time.monotonic() - t1
+
+    assert res2["combat_ended"] is True
+    assert loot_calls == 2
+    assert skill_calls == 2
+    assert elapsed_concurrent < 0.28
+    store.engine.dispose()
