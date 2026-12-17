@@ -16,6 +16,8 @@ import {
   computeIconBox,
   getNormalizedShape,
   getShapeCells,
+  isRotateKeyEvent,
+  resolveInventoryDropCell,
   rotateShape,
   type PolyominoCell,
 } from '../utils/inventoryGrid'
@@ -64,6 +66,8 @@ const lootRotationMap = reactive<Record<string, number>>({})
 const hoveredLootId = ref<string | null>(null)
 const inspectedLootId = ref<string | null>(null)
 const lootContextMenu = ref<{ itemId: string; x: number; y: number } | null>(null)
+let suppressNextLootClick = false
+let activeLootPointerCleanup: (() => void) | null = null
 
 function getRotation(itemId: string): number {
   return (lootRotationMap[itemId] ?? 0) % 4
@@ -135,6 +139,10 @@ const contextLootItem = computed(() =>
 )
 
 function openLootContextMenu(e: MouseEvent, item: Item) {
+  if (suppressNextLootClick && e.type === 'click') {
+    suppressNextLootClick = false
+    return
+  }
   e.preventDefault()
   e.stopPropagation()
   inspectedLootId.value = item.item_id
@@ -153,24 +161,81 @@ function toggleLootRotate(itemId: string) {
   lootRotationMap[itemId] = (getRotation(itemId) + 1) % 4
 }
 
-function handleLootDragStart(e: DragEvent, item: Item) {
-  closeLootContextMenu()
-  inspectedLootId.value = item.item_id
-  const rot = getRotation(item.item_id)
-  store.setDragging({
-    source: 'loot',
-    item,
-    rotation: rot,
-    rotated: rot % 2 === 1,
-  })
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move'
-    e.dataTransfer.setData('text/plain', item.item_id)
+function cleanupLootPointerDrag() {
+  if (activeLootPointerCleanup) {
+    activeLootPointerCleanup()
+    activeLootPointerCleanup = null
   }
 }
 
-function handleLootDragEnd() {
-  store.setDragging(null)
+function handleLootPointerDown(e: PointerEvent, item: Item) {
+  if (e.button !== 0) return
+  cleanupLootPointerDrag()
+
+  const startX = e.clientX
+  const startY = e.clientY
+  const rot = getRotation(item.item_id)
+  let started = false
+
+  const onPointerMove = (moveEvt: PointerEvent) => {
+    if (!started) {
+      if (Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY) < 4) return
+      started = true
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur()
+      }
+      document.body.style.userSelect = 'none'
+      closeLootContextMenu()
+      inspectedLootId.value = item.item_id
+      store.setDragging({
+        source: 'loot',
+        item,
+        rotation: rot,
+        rotated: rot % 2 === 1,
+        pointerX: moveEvt.clientX,
+        pointerY: moveEvt.clientY,
+        cellSize: CELL_SIZE,
+      })
+      return
+    }
+    if (!store.draggingItem) {
+      cleanupLootPointerDrag()
+      return
+    }
+    store.updateDraggingPointer(moveEvt.clientX, moveEvt.clientY)
+  }
+
+  const finishDrag = (endEvt: PointerEvent, cancelled: boolean) => {
+    cleanupLootPointerDrag()
+    if (!started) return
+    suppressNextLootClick = true
+    window.setTimeout(() => {
+      suppressNextLootClick = false
+    }, 0)
+    if (cancelled || !store.draggingItem) {
+      store.setDragging(null)
+      return
+    }
+    const targetCell = resolveInventoryDropCell(endEvt.clientX, endEvt.clientY)
+    if (targetCell) {
+      void store.dropItemToGrid(targetCell.x, targetCell.y)
+    } else {
+      store.setDragging(null)
+    }
+  }
+
+  const onPointerUp = (upEvt: PointerEvent) => finishDrag(upEvt, false)
+  const onPointerCancel = (cancelEvt: PointerEvent) => finishDrag(cancelEvt, true)
+
+  window.addEventListener('pointermove', onPointerMove)
+  window.addEventListener('pointerup', onPointerUp)
+  window.addEventListener('pointercancel', onPointerCancel)
+  activeLootPointerCleanup = () => {
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onPointerMove)
+    window.removeEventListener('pointerup', onPointerUp)
+    window.removeEventListener('pointercancel', onPointerCancel)
+  }
 }
 
 function handleGlobalClick() {
@@ -180,6 +245,13 @@ function handleGlobalClick() {
 function handleGlobalKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape' && lootContextMenu.value) {
     closeLootContextMenu()
+    return
+  }
+  if (isOpen.value && !store.draggingItem && !e.repeat && isRotateKeyEvent(e)) {
+    const targetId = hoveredLootId.value ?? lootContextMenu.value?.itemId ?? null
+    if (!targetId) return
+    e.preventDefault()
+    toggleLootRotate(targetId)
   }
 }
 
@@ -189,6 +261,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  cleanupLootPointerDrag()
   window.removeEventListener('click', handleGlobalClick)
   window.removeEventListener('keydown', handleGlobalKeyDown)
   if (lootDelayTimer !== null) {
@@ -315,8 +388,7 @@ function lootIconBox(packed: PackedLootItem) {
                 <div
                   v-for="cell in packed.cells"
                   :key="`${packed.item.item_id}-${cell.dx}-${cell.dy}`"
-                  draggable="true"
-                  class="absolute z-10 cursor-grab active:cursor-grabbing"
+                  class="touch-none absolute z-10 cursor-grab active:cursor-grabbing"
                   :class="[
                     store.draggingItem?.item.item_id === packed.item.item_id
                       ? 'opacity-30 pointer-events-none'
@@ -354,8 +426,7 @@ function lootIconBox(packed: PackedLootItem) {
                   @mouseleave="hoveredLootId = hoveredLootId === packed.item.item_id ? null : hoveredLootId"
                   @click="openLootContextMenu($event, packed.item)"
                   @contextmenu="openLootContextMenu($event, packed.item)"
-                  @dragstart="handleLootDragStart($event, packed.item)"
-                  @dragend="handleLootDragEnd"
+                  @pointerdown="handleLootPointerDown($event, packed.item)"
                 >
                   <span
                     v-if="cell.isLabelCell"

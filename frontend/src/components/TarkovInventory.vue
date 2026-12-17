@@ -6,7 +6,7 @@ let keyHandler: ((e: KeyboardEvent) => void) | null = null
 
 <script setup lang="ts">
 import { Backpack, LayoutGrid, RotateCw, Sparkles, Trash2 } from 'lucide-vue-next'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import PixelIcon from './PixelIcon.vue'
 import { useGameStore } from '../stores/gameStore'
 import { RARITY_META, type PlacedItem } from '../types/game'
@@ -19,6 +19,9 @@ import {
   getItemRotation,
   getNormalizedShape,
   getShapeCells,
+  isRotateKeyEvent,
+  registerInventoryGridResolver,
+  resolveInventoryDropCell,
   rotateShape,
   type PolyominoCell,
 } from '../utils/inventoryGrid'
@@ -37,9 +40,14 @@ const props = withDefaults(
 )
 
 const store = useGameStore()
+const gridWrapRef = ref<HTMLElement | null>(null)
+const gridElRef = ref<HTMLElement | null>(null)
 const hoverCell = ref<{ x: number; y: number } | null>(null)
 const inspectedItemId = ref<string | null>(null)
 const hoveredItemId = ref<string | null>(null)
+let suppressNextClick = false
+let unregisterGridResolver: (() => void) | null = null
+let activePointerCleanup: (() => void) | null = null
 
 // Windows 右键风格浮层菜单状态（点击或右键物品弹出，点击空白处或按 Esc 自动收起）
 const contextMenu = ref<{
@@ -65,6 +73,10 @@ function isUsableItem(placed: PlacedItem): boolean {
 }
 
 function openContextMenu(e: MouseEvent, placed: PlacedItem) {
+  if (suppressNextClick && e.type === 'click') {
+    suppressNextClick = false
+    return
+  }
   e.preventDefault()
   e.stopPropagation()
   inspectedItemId.value = placed.item.item_id
@@ -86,6 +98,15 @@ function handleGlobalClick() {
 function handleGlobalKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape' && contextMenu.value) {
     closeContextMenu()
+    return
+  }
+  if (!store.draggingItem && !e.repeat && isRotateKeyEvent(e)) {
+    const targetId = hoveredItemId.value ?? contextMenu.value?.itemId ?? null
+    if (!targetId) return
+    const target = placedItems.value.find((p) => p.item.item_id === targetId)
+    if (!target) return
+    e.preventDefault()
+    void store.rotatePlacedItem(target.item.item_id, target.x, target.y, getItemRotation(target))
   }
 }
 
@@ -160,44 +181,131 @@ function isPreviewCell(cx: number, cy: number): 'valid' | 'invalid' | null {
   return null
 }
 
-function handleDragStart(e: DragEvent, placed: PlacedItem) {
-  closeContextMenu()
-  inspectedItemId.value = placed.item.item_id
-  const rot = getItemRotation(placed)
-  store.setDragging({
-    source: 'inventory',
-    item: placed.item,
-    rotation: rot,
-    rotated: rot % 2 === 1,
-  })
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move'
-    e.dataTransfer.setData('text/plain', placed.item.item_id)
+function resolveCellAtPoint(clientX: number, clientY: number): { x: number; y: number } | null {
+  const wrapEl = gridWrapRef.value
+  const gridEl = gridElRef.value
+  if (!wrapEl || !gridEl) return null
+  const hitEl = document.elementFromPoint(clientX, clientY)
+  if (!hitEl || !wrapEl.contains(hitEl)) return null
+  const rect = gridEl.getBoundingClientRect()
+  const cx = Math.floor((clientX - rect.left) / props.cellSize)
+  const cy = Math.floor((clientY - rect.top) / props.cellSize)
+  if (cx < 0 || cy < 0 || cx >= cols.value || cy >= rows.value) return null
+  return { x: cx, y: cy }
+}
+
+watch(
+  () =>
+    store.draggingItem
+      ? `${store.draggingItem.pointerX},${store.draggingItem.pointerY},${store.draggingItem.rotation}`
+      : null,
+  () => {
+    const drag = store.draggingItem
+    if (!drag) {
+      hoverCell.value = null
+      return
+    }
+    hoverCell.value = resolveCellAtPoint(drag.pointerX, drag.pointerY)
+  },
+)
+
+function cleanupPointerDrag() {
+  if (activePointerCleanup) {
+    activePointerCleanup()
+    activePointerCleanup = null
   }
 }
 
-function handleDragEnd() {
-  hoverCell.value = null
-  store.setDragging(null)
-}
+function handleItemPointerDown(e: PointerEvent, placed: PlacedItem) {
+  if (e.button !== 0) return
+  cleanupPointerDrag()
 
-function handleCellDragOver(e: DragEvent, cx: number, cy: number) {
-  e.preventDefault()
-  hoverCell.value = { x: cx, y: cy }
-}
+  const startX = e.clientX
+  const startY = e.clientY
+  const rot = getItemRotation(placed)
+  let started = false
 
-async function handleCellDrop(e: DragEvent, cx: number, cy: number) {
-  e.preventDefault()
-  hoverCell.value = null
-  await store.dropItemToGrid(cx, cy)
+  const onPointerMove = (moveEvt: PointerEvent) => {
+    if (!started) {
+      if (Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY) < 4) return
+      started = true
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur()
+      }
+      document.body.style.userSelect = 'none'
+      closeContextMenu()
+      inspectedItemId.value = placed.item.item_id
+      store.setDragging({
+        source: 'inventory',
+        item: placed.item,
+        rotation: rot,
+        rotated: rot % 2 === 1,
+        pointerX: moveEvt.clientX,
+        pointerY: moveEvt.clientY,
+        cellSize: props.cellSize,
+      })
+      return
+    }
+    if (!store.draggingItem) {
+      cleanupPointerDrag()
+      return
+    }
+    store.updateDraggingPointer(moveEvt.clientX, moveEvt.clientY)
+  }
+
+  const finishDrag = (endEvt: PointerEvent, cancelled: boolean) => {
+    cleanupPointerDrag()
+    if (!started) return
+    suppressNextClick = true
+    window.setTimeout(() => {
+      suppressNextClick = false
+    }, 0)
+    hoverCell.value = null
+    if (cancelled || !store.draggingItem) {
+      store.setDragging(null)
+      return
+    }
+    const targetCell = resolveInventoryDropCell(endEvt.clientX, endEvt.clientY)
+    if (targetCell) {
+      void store.dropItemToGrid(targetCell.x, targetCell.y)
+    } else {
+      store.setDragging(null)
+    }
+  }
+
+  const onPointerUp = (upEvt: PointerEvent) => finishDrag(upEvt, false)
+  const onPointerCancel = (cancelEvt: PointerEvent) => finishDrag(cancelEvt, true)
+
+  window.addEventListener('pointermove', onPointerMove)
+  window.addEventListener('pointerup', onPointerUp)
+  window.addEventListener('pointercancel', onPointerCancel)
+  activePointerCleanup = () => {
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onPointerMove)
+    window.removeEventListener('pointerup', onPointerUp)
+    window.removeEventListener('pointercancel', onPointerCancel)
+  }
 }
 
 onMounted(() => {
+  unregisterGridResolver = registerInventoryGridResolver(resolveCellAtPoint)
   window.addEventListener('click', handleGlobalClick)
   window.addEventListener('keydown', handleGlobalKeyDown)
   if (keyListenerCount === 0) {
     keyHandler = (e: KeyboardEvent) => {
-      if ((e.key === 'r' || e.key === 'R') && store.draggingItem) {
+      if (!store.draggingItem) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        store.setDragging(null)
+        return
+      }
+      if (
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'r' || e.key === 'R' || e.code === 'KeyR')
+      ) {
         e.preventDefault()
         store.toggleDraggingRotate()
       }
@@ -208,6 +316,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  cleanupPointerDrag()
+  if (unregisterGridResolver) {
+    unregisterGridResolver()
+    unregisterGridResolver = null
+  }
   window.removeEventListener('click', handleGlobalClick)
   window.removeEventListener('keydown', handleGlobalKeyDown)
   keyListenerCount = Math.max(0, keyListenerCount - 1)
@@ -257,15 +370,16 @@ onUnmounted(() => {
     >
       <!-- 二维格子容器 -->
       <div
+        ref="gridWrapRef"
         class="relative shrink-0 select-none overflow-hidden border-4 border-[#1a1c2c] bg-[#f4f4f4]"
         :style="{
           width: `${cols * props.cellSize + 8}px`,
           height: `${rows * props.cellSize + 8}px`,
         }"
-        @dragleave.self="hoverCell = null"
       >
         <!-- 底层经纬网格（空缺凹槽直接可接收拖拽落点） -->
         <div
+          ref="gridElRef"
           class="grid"
           :style="{
             gridTemplateColumns: `repeat(${cols}, ${props.cellSize}px)`,
@@ -281,8 +395,6 @@ onUnmounted(() => {
                 'bg-[#00e436] border-[#1a1c2c]': isPreviewCell(x - 1, y - 1) === 'valid',
                 'bg-[#ff004d] border-[#1a1c2c]': isPreviewCell(x - 1, y - 1) === 'invalid',
               }"
-              @dragover="handleCellDragOver($event, x - 1, y - 1)"
-              @drop="handleCellDrop($event, x - 1, y - 1)"
             />
           </template>
         </div>
@@ -292,8 +404,7 @@ onUnmounted(() => {
           <div
             v-for="cell in getPlacedCells(placed)"
             :key="`${placed.item.item_id}-${cell.dx}-${cell.dy}`"
-            draggable="true"
-            class="absolute z-10 cursor-grab active:cursor-grabbing"
+            class="touch-none absolute z-10 cursor-grab active:cursor-grabbing"
             :class="[
               store.draggingItem?.item.item_id === placed.item.item_id
                 ? 'opacity-30 pointer-events-none'
@@ -331,10 +442,7 @@ onUnmounted(() => {
             @mouseleave="hoveredItemId = hoveredItemId === placed.item.item_id ? null : hoveredItemId"
             @click="openContextMenu($event, placed)"
             @contextmenu="openContextMenu($event, placed)"
-            @dragstart="handleDragStart($event, placed)"
-            @dragend="handleDragEnd"
-            @dragover="handleCellDragOver($event, cell.gx, cell.gy)"
-            @drop="handleCellDrop($event, cell.gx, cell.gy)"
+            @pointerdown="handleItemPointerDown($event, placed)"
           >
             <span
               v-if="cell.isLabelCell"

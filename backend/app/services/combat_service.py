@@ -1,3 +1,8 @@
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+import random
+import threading
+import time
 from typing import Any
 
 from app.core.dice import CheckOutcome
@@ -5,6 +10,7 @@ from app.core.models import (
     EnemyIntent,
     Entity,
     EventType,
+    Item,
     MapNode,
     NodeEvent,
     Skill,
@@ -31,8 +37,103 @@ from app.services.rules.entity_rules import (
 )
 
 
+_PREFETCH_TTL_SECONDS = 1800.0
+
+
+@dataclass
+class _CombatRewardPrefetch:
+    """战斗节点后台预生成缓存条目（战利品池 + 技能 3 选 1 候选池）"""
+
+    loot_future: Future[tuple[list[Item], str | None]] | None = None
+    skill_future: Future[list[Skill]] | None = None
+    loot_consumed: int = 0
+    created_at: float = field(default_factory=time.monotonic)
+
+
 class CombatMixin:
     """战斗回合裁决模块：编排防御、技能连携、攻击交换与战后结算（纯数学与 AI 规则委托至 rules/combat_rules.py）"""
+
+    def _ensure_reward_runtime(self) -> tuple[ThreadPoolExecutor, threading.Lock, dict[tuple[str, str], _CombatRewardPrefetch]]:
+        executor = getattr(self, "_reward_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="combat-reward")
+            self._reward_executor = executor
+        lock = getattr(self, "_prefetch_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._prefetch_lock = lock
+        cache = getattr(self, "_combat_reward_cache", None)
+        if cache is None:
+            cache = {}
+            self._combat_reward_cache = cache
+        return executor, lock, cache
+
+    def _clear_combat_reward_cache(self, cache_key: tuple[str, str] | None = None) -> None:
+        """清理战斗奖励预生成缓存（开新局/重置时全清，单场战斗结束后按节点清理）"""
+        _, lock, cache = self._ensure_reward_runtime()
+        with lock:
+            if cache_key is None:
+                cache.clear()
+            else:
+                cache.pop(cache_key, None)
+
+    def prefetch_combat_rewards(
+        self,
+        *,
+        world_meta: dict[str, Any],
+        node: MapNode,
+        player: Entity,
+        enemies: list[Entity],
+    ) -> None:
+        """进入战斗节点或首回合后，在后台线程池异步预生成战利品与技能候选池（完全在 self._lock 之外运行）"""
+        if self.llm_provider is None:
+            return
+        evt = node.active_event
+        if evt is None or evt.event_type != EventType.COMBAT or node.event_resolved:
+            return
+        if node.is_boss_node or not player.is_alive:
+            return
+        alive_enemies = [e for e in enemies if e.is_alive]
+        if not alive_enemies:
+            return
+
+        world_id = str(world_meta.get("world_id") or "default")
+        cache_key = (world_id, node.node_id)
+        executor, lock, cache = self._ensure_reward_runtime()
+
+        now = time.monotonic()
+        with lock:
+            existing = cache.get(cache_key)
+            if existing is not None and (now - existing.created_at) < _PREFETCH_TTL_SECONDS:
+                return
+            entry = _CombatRewardPrefetch(created_at=now)
+            cache[cache_key] = entry
+
+        # 复制不可变上下文，避免后台线程接触任何可变实体状态
+        meta_copy = dict(world_meta)
+        is_elite = node.risk_level == "elite" or node.special_tag == "elite"
+        fortune_val = player.get_effective_attributes().fortune + (15 if is_elite else 0)
+        enemy_names = "、".join(e.name for e in alive_enemies)
+        loot_count = 2 * len(alive_enemies)
+        loot_context = f"玩家在【{node.node_name}】击败了敌人「{enemy_names}」"
+        owned_roles = {s.synergy_role for s in player.skills}
+        existing_skill_names = [s.name for s in player.skills] + [s.name for s in player.pending_skills]
+
+        entry.loot_future = executor.submit(
+            self._generate_loot_items_only,
+            meta_copy,
+            fortune_val,
+            loot_count,
+            loot_context,
+        )
+        entry.skill_future = executor.submit(
+            self._build_combat_skill_choices,
+            owned_roles=owned_roles,
+            existing_names=existing_skill_names,
+            world_meta=meta_copy,
+            node_name=node.node_name,
+            killed_names=enemy_names,
+        )
 
     @staticmethod
     def _choose_enemy_intent(enemy: Entity) -> str:
@@ -139,28 +240,107 @@ class CombatMixin:
             per_kill_gold = 100 if current_node.is_boss_node else (55 if is_elite else 25)
             player.gold += per_kill_gold * len(newly_killed)
 
-        # 仅在玩家存活且非 Boss 通关时掉落异形战利品
-        if newly_killed and player.is_player and player.is_alive and not victory_now:
-            fortune_val = player.get_effective_attributes().fortune
-            killed_names = "、".join(e.name for e in newly_killed)
-            context_desc = f"{kill_context_prefix}击败了敌人「{killed_names}」"
-            loot_items, loot_error = self._safe_generate_loot(
-                world=world,
-                fortune_value=fortune_val + (15 if is_elite else 0),
-                count=2 * len(newly_killed),
-                context=context_desc,
-            )
-            if loot_items:
-                player.inventory.pending_loot.extend(loot_items)
-                dropped_loot = [i.model_dump(mode="json") for i in loot_items]
+        # 仅在玩家存活且非 Boss 通关时掉落异形战利品与技能三选一
+        world_meta = world.get("meta") or {}
+        world_id = str(world_meta.get("world_id") or "default")
+        cache_key = (world_id, current_node.node_id)
 
+        need_loot = bool(newly_killed and player.is_player and player.is_alive and not victory_now)
+        need_skill = False
         if all_dead and not victory_now and newly_killed and player.is_player and player.is_alive:
-            self._maybe_grant_combat_skill_choices(
+            chance = 1.0 if (is_elite or len(player.skills) < 2) else 0.55
+            need_skill = random.random() <= chance
+
+        if need_loot or need_skill:
+            executor, lock, cache = self._ensure_reward_runtime()
+            with lock:
+                cached_entry = cache.get(cache_key)
+                if (
+                    cached_entry is not None
+                    and (time.monotonic() - cached_entry.created_at) >= _PREFETCH_TTL_SECONDS
+                ):
+                    cache.pop(cache_key, None)
+                    cached_entry = None
+
+            killed_names = "、".join(e.name for e in newly_killed)
+            loot_count = 2 * len(newly_killed)
+            fortune_val = player.get_effective_attributes().fortune + (15 if is_elite else 0)
+            context_desc = f"{kill_context_prefix}击败了敌人「{killed_names}」"
+
+            # 优先复用后台预生成的 Future；未命中时将战利品与技能并发提交到线程池
+            loot_future: Future[tuple[list[Item], str | None]] | None = None
+            from_prefetched_loot = False
+            if need_loot:
+                if cached_entry is not None and cached_entry.loot_future is not None:
+                    loot_future = cached_entry.loot_future
+                    from_prefetched_loot = True
+                elif self.llm_provider is not None:
+                    loot_future = executor.submit(
+                        self._generate_loot_items_only,
+                        dict(world_meta),
+                        fortune_val,
+                        loot_count,
+                        context_desc,
+                    )
+
+            skill_future: Future[list[Skill]] | None = None
+            if need_skill:
+                if cached_entry is not None and cached_entry.skill_future is not None:
+                    skill_future = cached_entry.skill_future
+                else:
+                    owned_roles = {s.synergy_role for s in player.skills}
+                    existing_names = [s.name for s in player.skills] + [
+                        s.name for s in player.pending_skills
+                    ]
+                    skill_future = executor.submit(
+                        self._build_combat_skill_choices,
+                        owned_roles=owned_roles,
+                        existing_names=existing_names,
+                        world_meta=dict(world_meta),
+                        node_name=current_node.node_name,
+                        killed_names=killed_names,
+                    )
+
+            if loot_future is not None:
+                try:
+                    raw_loot_items, loot_error = loot_future.result()
+                except Exception as err:
+                    raw_loot_items, loot_error = [], f"战利品生成失败（已安全跳过）：{err}"
+
+                if from_prefetched_loot and cached_entry is not None:
+                    start_idx = cached_entry.loot_consumed
+                    loot_items = raw_loot_items[start_idx : start_idx + loot_count]
+                    cached_entry.loot_consumed = start_idx + len(loot_items)
+                else:
+                    loot_items = raw_loot_items
+
+                if loot_items:
+                    self._persist_loot_items(world_id, loot_items)
+                    player.inventory.pending_loot.extend(loot_items)
+                    dropped_loot = [i.model_dump(mode="json") for i in loot_items]
+
+            if skill_future is not None:
+                try:
+                    raw_choices = skill_future.result()
+                except Exception:
+                    raw_choices = []
+                if raw_choices:
+                    existing_set = {s.name for s in player.skills} | {
+                        s.name for s in player.pending_skills
+                    }
+                    player.skill_reward_choices = self._dedupe_skill_choices(
+                        raw_choices, existing_set
+                    )
+
+        if all_dead or victory_now:
+            self._clear_combat_reward_cache(cache_key)
+        elif player.is_player and player.is_alive and not current_node.is_boss_node:
+            # 若通过奇遇/非 move_to 入口进入战斗，首回合结束时自动补发后台预生成
+            self.prefetch_combat_rewards(
+                world_meta=world_meta,
+                node=current_node,
                 player=player,
-                world_meta=world.get("meta") or {},
-                node_name=current_node.node_name,
-                killed_names="、".join(e.name for e in newly_killed),
-                is_elite=is_elite,
+                enemies=list(node_enemy_map.values()),
             )
 
         return newly_killed, dropped_loot, loot_error, learned_skill, pending_skill, victory_now

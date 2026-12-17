@@ -81,22 +81,16 @@ class SkillMixin:
         )
         return self._grant_skill_to_player(player, skill)
 
-    def _maybe_grant_combat_skill_choices(
+    def _build_combat_skill_choices(
         self,
-        player: Entity,
+        *,
+        owned_roles: set[str],
+        existing_names: list[str],
         world_meta: dict[str, Any],
         node_name: str,
         killed_names: str,
-        *,
-        is_elite: bool = False,
-    ) -> list[dict[str, Any]]:
-        """战斗胜利后生成 3 选 1 技能候选池（精英战 100%，未满 2 技能 100%，普通战 55%）"""
-        chance = 1.0 if (is_elite or len(player.skills) < 2) else 0.55
-        if random.random() > chance:
-            return []
-
-        # 精选 3 个互补联动定位（优先补齐玩家尚未拥有的 detonate / echo / sustain / setup）
-        owned_roles = {s.synergy_role for s in player.skills}
+    ) -> list[Skill]:
+        """无副作用地构建战斗胜利 3 选 1 技能候选池（1 个 LLM 动态技能 + 2 个互补兜底），可供后台预生成与并发结算复用"""
         role_attr_pool: dict[str, list[str]] = {
             "setup": ["strength", "fortune"],
             "detonate": ["intelligence"],
@@ -107,7 +101,7 @@ class SkillMixin:
         all_roles = missing_roles + [r for r in ("detonate", "echo", "sustain", "setup") if r in owned_roles]
         chosen_roles = all_roles[:3]
 
-        existing = [s.name for s in player.skills] + [s.name for s in player.pending_skills]
+        existing = list(existing_names)
         choices: list[Skill] = []
         for idx, role in enumerate(chosen_roles):
             attr = random.choice(role_attr_pool[role])
@@ -125,7 +119,43 @@ class SkillMixin:
                 sk = fallback_skill_for_attr(preferred_attr=attr, existing_names=set(existing))
             existing.append(sk.name)
             choices.append(sk)
+        return choices
 
+    @staticmethod
+    def _dedupe_skill_choices(choices: list[Skill], existing_names: set[str]) -> list[Skill]:
+        """发放预生成技能池前做一次去重兜底，避免与玩家战斗中刚习得的技能重名"""
+        taken = set(existing_names)
+        final_choices: list[Skill] = []
+        for sk in choices:
+            if sk.name in taken:
+                sk = fallback_skill_for_attr(preferred_attr=sk.attr_name, existing_names=taken)
+            taken.add(sk.name)
+            final_choices.append(sk)
+        return final_choices
+
+    def _maybe_grant_combat_skill_choices(
+        self,
+        player: Entity,
+        world_meta: dict[str, Any],
+        node_name: str,
+        killed_names: str,
+        *,
+        is_elite: bool = False,
+    ) -> list[dict[str, Any]]:
+        """战斗胜利后生成 3 选 1 技能候选池（精英战 100%，未满 2 技能 100%，普通战 55%）"""
+        chance = 1.0 if (is_elite or len(player.skills) < 2) else 0.55
+        if random.random() > chance:
+            return []
+
+        owned_roles = {s.synergy_role for s in player.skills}
+        existing = [s.name for s in player.skills] + [s.name for s in player.pending_skills]
+        choices = self._build_combat_skill_choices(
+            owned_roles=owned_roles,
+            existing_names=existing,
+            world_meta=world_meta,
+            node_name=node_name,
+            killed_names=killed_names,
+        )
         player.skill_reward_choices = choices
         return [s.model_dump(mode="json") for s in choices]
 

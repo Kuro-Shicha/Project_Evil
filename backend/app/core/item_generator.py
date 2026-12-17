@@ -8,10 +8,10 @@ from langchain_openai import ChatOpenAI
 
 from app.core.llm_utils import strip_code_fence
 from app.core.models import Item, VALID_ATTRS, normalize_shape_matrix
-from app.core.pixel_icons import sanitize_icon
+from app.core.pixel_icons import ICON_TYPES, sanitize_icon
 
-# 物品生成输出上限（含 64 字符图标，最多 3 件）
-ITEM_GEN_MAX_TOKENS = 1200
+# 物品生成输出上限（使用 icon_type 枚举替代 64 字符像素矩阵，大幅缩短生成耗时）
+ITEM_GEN_MAX_TOKENS = 800
 
 # 确定性数值安全边界：防止 LLM 生成破坏平衡的数值或超大占格
 RARITY_LIMITS: dict[str, dict[str, int]] = {
@@ -51,7 +51,7 @@ ITEM_GEN_SYSTEM_PROMPT = """你负责根据【世界观背景】、【掉落情�
   "rarity": "common | rare | epic（严格等于指定品质）",
   "shape": "二维 0/1 整数矩阵，1 表示物品实际占据的格子，0 表示空缺格（最大 3x3）。请根据物品真实轮廓设计形状，不要全是单调长条！例如：小药瓶/芯片 [[1]]，拐角/短柄 [[1,0],[1,1]]，手枪/弯刀 L形 [[1,0],[1,0],[1,1]]，战斧/重锤 T形 [[1,1,1],[0,1,0]]，锁链/导管 Z形 [[1,1,0],[0,1,1]]，圣徽/核心 十字形 [[0,1,0],[1,1,1],[0,1,0]]",
   "modifiers": {"strength|dexterity|intelligence|fortune|will|tolerance": 正整数},
-  "icon": "64 字符字符串（8 行×8 列，按行拼接，无分隔符），8-bit 像素图标。字符取值：0=透明 1=深靛蓝(轮廓) 2=白 3=红 4=绿 5=蓝 6=黄。用 1 画轮廓、最多 2 种填充色画出该物品可辨认的剪影，背景留 0，至少 8 个非 0 字符"
+  "icon_type": "从以下枚举中选一个最贴合外观的图标类型：blade | axe | gun | staff | shield | armor | potion | ring | relic | scroll | chip | gem | key | boot | crate"
 }
 
 写作约束：
@@ -93,7 +93,10 @@ def _sanitize_item(raw: dict[str, Any], forced_rarity: str) -> Item:
             clean_mods[k] = clamped
 
     name = str(raw.get("name") or "遗落物件").strip()[:16]
-    icon = sanitize_icon(raw.get("icon"), name=name)
+    icon_type = raw.get("icon_type") if isinstance(raw.get("icon_type"), str) else None
+    if icon_type and icon_type.strip().lower() not in ICON_TYPES:
+        icon_type = None
+    icon = sanitize_icon(raw.get("icon"), name=name, icon_type=icon_type)
 
     return Item(
         item_id=f"item_{uuid.uuid4().hex[:8]}",

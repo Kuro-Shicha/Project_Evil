@@ -1,11 +1,16 @@
+import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from app.agent.graph import generate_action_suggestions, graph
+from app.agent.graph import (
+    agenerate_action_suggestions,
+    generate_action_suggestions,
+    graph,
+)
 from app.runtime import service, store
 from app.services.combat_log import build_minimal_combat_log
 
@@ -61,106 +66,197 @@ def _build_compact_combat_summary(
     return f"{short_input}{tail}"
 
 
-def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[str, str]]:
-    """驱动 LangGraph 并通过 SSE 依次推送判定结果、属性变化、流式剧情与最新快照（持久化剧情记录，done 不阻塞于建议生成）"""
-    narrative_parts: list[str] = []
-    turn_rolls: list[dict] = []
-    turn_changes: list[dict] = []
-    step_summaries: list[str] = []
-    rule_error: str | None = None
-
-    try:
-        if not compact_log:
-            store.append_narrative_log("player", user_input)
-        for chunk in graph.stream({"user_input": user_input}, stream_mode="custom"):
-            if not isinstance(chunk, dict):
-                continue
-            msg_type = chunk.get("type")
-            if msg_type == "turn_result":
-                turn_rolls = chunk.get("rolls", [])
-                turn_changes = chunk.get("state_changes", [])
-                step_action = chunk.get("action") if isinstance(chunk.get("action"), dict) else None
-                raw_res = chunk.get("result")
-                step_res = raw_res if isinstance(raw_res, dict) else None
-                step_err = step_res.get("error") if (step_res and isinstance(step_res.get("error"), str)) else None
-                if step_err:
-                    rule_error = step_err
-                if compact_log:
-                    step_summaries.append(
-                        _build_compact_combat_summary(
-                            user_input=user_input,
-                            action=step_action,
-                            result=step_res,
-                            state_changes=turn_changes,
-                            rule_error=step_err,
-                        )
-                    )
-                yield {
-                    "event": "turn_result",
-                    "data": json.dumps(
-                        {
-                            "action": chunk.get("action"),
-                            "rolls": turn_rolls,
-                            "state_changes": turn_changes,
-                            "result": raw_res,
-                            "rag_hits": chunk.get("rag_hits", []),
-                            "status": chunk.get("status", "ok"),
-                            "fallback_reason": chunk.get("fallback_reason"),
-                            "step_count": chunk.get("step_count", 1),
-                        },
-                        ensure_ascii=False,
-                    ),
-                }
-            elif msg_type == "narrative_delta":
-                delta = chunk.get("delta", "")
-                narrative_parts.append(delta)
-                yield {
-                    "event": "narrative_delta",
-                    "data": json.dumps({"delta": delta}, ensure_ascii=False),
-                }
-            elif msg_type == "agent_trace":
-                yield {
-                    "event": "agent_trace",
-                    "data": json.dumps(chunk.get("trace") or {}, ensure_ascii=False),
-                }
-
-        full_narrative = "".join(narrative_parts).strip()
+def _handle_graph_chunk(
+    chunk: dict,
+    *,
+    user_input: str,
+    compact_log: bool,
+    narrative_parts: list[str],
+    state_acc: dict,
+) -> dict[str, str] | None:
+    msg_type = chunk.get("type")
+    if msg_type == "turn_result":
+        turn_rolls = chunk.get("rolls", [])
+        turn_changes = chunk.get("state_changes", [])
+        state_acc["turn_rolls"] = turn_rolls
+        state_acc["turn_changes"] = turn_changes
+        step_action = chunk.get("action") if isinstance(chunk.get("action"), dict) else None
+        raw_res = chunk.get("result")
+        step_res = raw_res if isinstance(raw_res, dict) else None
+        step_err = step_res.get("error") if (step_res and isinstance(step_res.get("error"), str)) else None
+        if step_err:
+            state_acc["rule_error"] = step_err
         if compact_log:
-            summary = " → ".join(s for s in step_summaries if s) or user_input[:28]
-            combat_log = store.append_narrative_log(
-                "combat",
-                summary,
-                rolls=turn_rolls,
-                state_changes=turn_changes,
-                rule_error=rule_error if not step_summaries else None,
+            state_acc["step_summaries"].append(
+                _build_compact_combat_summary(
+                    user_input=user_input,
+                    action=step_action,
+                    result=step_res,
+                    state_changes=turn_changes,
+                    rule_error=step_err,
+                )
             )
-            yield {
+        return {
+            "event": "turn_result",
+            "data": json.dumps(
+                {
+                    "action": chunk.get("action"),
+                    "rolls": turn_rolls,
+                    "state_changes": turn_changes,
+                    "result": raw_res,
+                    "rag_hits": chunk.get("rag_hits", []),
+                    "status": chunk.get("status", "ok"),
+                    "fallback_reason": chunk.get("fallback_reason"),
+                    "step_count": chunk.get("step_count", 1),
+                },
+                ensure_ascii=False,
+            ),
+        }
+    if msg_type == "narrative_delta":
+        delta = chunk.get("delta", "")
+        narrative_parts.append(delta)
+        return {
+            "event": "narrative_delta",
+            "data": json.dumps({"delta": delta}, ensure_ascii=False),
+        }
+    if msg_type == "agent_trace":
+        return {
+            "event": "agent_trace",
+            "data": json.dumps(chunk.get("trace") or {}, ensure_ascii=False),
+        }
+    return None
+
+
+def _build_tail_events(
+    *,
+    user_input: str,
+    compact_log: bool,
+    narrative_parts: list[str],
+    state_acc: dict,
+) -> list[dict[str, str]]:
+    tail: list[dict[str, str]] = []
+    full_narrative = "".join(narrative_parts).strip()
+    turn_rolls = state_acc["turn_rolls"]
+    turn_changes = state_acc["turn_changes"]
+    step_summaries = state_acc["step_summaries"]
+    rule_error = state_acc["rule_error"]
+
+    if compact_log:
+        summary = " → ".join(s for s in step_summaries if s) or user_input[:28]
+        combat_log = store.append_narrative_log(
+            "combat",
+            summary,
+            rolls=turn_rolls,
+            state_changes=turn_changes,
+            rule_error=rule_error if not step_summaries else None,
+        )
+        tail.append(
+            {
                 "event": "combat_log",
                 "data": json.dumps(combat_log, ensure_ascii=False),
             }
-        elif full_narrative or turn_rolls or turn_changes or rule_error:
-            store.append_narrative_log(
-                "dm",
-                full_narrative,
-                rolls=turn_rolls,
-                state_changes=turn_changes,
-                rule_error=rule_error,
-            )
+        )
+    elif full_narrative or turn_rolls or turn_changes or rule_error:
+        store.append_narrative_log(
+            "dm",
+            full_narrative,
+            rolls=turn_rolls,
+            state_changes=turn_changes,
+            rule_error=rule_error,
+        )
 
-        snapshot = service.get_snapshot()
-        yield {
+    snapshot = service.get_snapshot()
+    tail.append(
+        {
             "event": "snapshot",
             "data": json.dumps(snapshot, ensure_ascii=False),
         }
-
-        # 立即推送 done 事件，避免阻塞等待额外的行动建议 LLM 调用（前端收到 done 后异步拉取建议）
-        yield {
+    )
+    tail.append(
+        {
             "event": "done",
             "data": json.dumps(
                 {"status": "completed", "version": snapshot["world"]["version"]},
                 ensure_ascii=False,
             ),
         }
+    )
+    return tail
+
+
+def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[str, str]]:
+    """同步版 SSE 事件流生成器（保留供离线单测直接调用）"""
+    narrative_parts: list[str] = []
+    state_acc: dict = {
+        "turn_rolls": [],
+        "turn_changes": [],
+        "step_summaries": [],
+        "rule_error": None,
+    }
+    try:
+        if not compact_log:
+            store.append_narrative_log("player", user_input)
+        for chunk in graph.stream({"user_input": user_input}, stream_mode="custom"):
+            if not isinstance(chunk, dict):
+                continue
+            evt = _handle_graph_chunk(
+                chunk,
+                user_input=user_input,
+                compact_log=compact_log,
+                narrative_parts=narrative_parts,
+                state_acc=state_acc,
+            )
+            if evt is not None:
+                yield evt
+
+        for tail_evt in _build_tail_events(
+            user_input=user_input,
+            compact_log=compact_log,
+            narrative_parts=narrative_parts,
+            state_acc=state_acc,
+        ):
+            yield tail_evt
+    except Exception as e:
+        yield {
+            "event": "error",
+            "data": json.dumps({"message": str(e)}, ensure_ascii=False),
+        }
+
+
+async def _astream_turn(user_input: str, compact_log: bool = False) -> AsyncIterator[dict[str, str]]:
+    """异步协程版 SSE 事件流：原生驱动 graph.astream，支持非阻塞并发与客户端断连自动取消"""
+    narrative_parts: list[str] = []
+    state_acc: dict = {
+        "turn_rolls": [],
+        "turn_changes": [],
+        "step_summaries": [],
+        "rule_error": None,
+    }
+    try:
+        if not compact_log:
+            store.append_narrative_log("player", user_input)
+        async for chunk in graph.astream({"user_input": user_input}, stream_mode="custom"):
+            if not isinstance(chunk, dict):
+                continue
+            evt = _handle_graph_chunk(
+                chunk,
+                user_input=user_input,
+                compact_log=compact_log,
+                narrative_parts=narrative_parts,
+                state_acc=state_acc,
+            )
+            if evt is not None:
+                yield evt
+
+        for tail_evt in _build_tail_events(
+            user_input=user_input,
+            compact_log=compact_log,
+            narrative_parts=narrative_parts,
+            state_acc=state_acc,
+        ):
+            yield tail_evt
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         yield {
             "event": "error",
@@ -169,17 +265,17 @@ def _stream_turn(user_input: str, compact_log: bool = False) -> Iterator[dict[st
 
 
 @router.post("/action")
-def submit_action(req: ActionRequest):
-    """提交玩家自由动作，返回 SSE 实时事件流"""
-    return EventSourceResponse(_stream_turn(req.user_input, compact_log=req.compact_log))
+async def submit_action(req: ActionRequest):
+    """提交玩家自由动作，返回异步 SSE 实时事件流"""
+    return EventSourceResponse(_astream_turn(req.user_input, compact_log=req.compact_log))
 
 
 @router.post("/suggestions")
-def get_dynamic_suggestions(req: SuggestionRequest):
-    """根据当前世界快照与上下文，由 LLM 动态生成行动灵感"""
+async def get_dynamic_suggestions(req: SuggestionRequest):
+    """根据当前世界快照与上下文，由 LLM 异步动态生成行动灵感"""
     snapshot = service.get_snapshot()
     try:
-        suggestions = generate_action_suggestions(snapshot, req.recent_narrative)
+        suggestions = await agenerate_action_suggestions(snapshot, req.recent_narrative)
         return {"suggestions": suggestions}
     except Exception:
         return {"suggestions": []}

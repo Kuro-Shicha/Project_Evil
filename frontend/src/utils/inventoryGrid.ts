@@ -145,3 +145,44 @@ export function computeIconBox(
     size: Math.max(16, Math.min(w, h) * cellSize - 14),
   }
 }
+
+/** 判断事件目标是否处于文本输入控件内，避免拦截正常打字 */
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  )
+}
+
+/** 判断是否按下了用于旋转物品的 R 键（兼容大小写与中文输入法下的物理键位） */
+export function isRotateKeyEvent(e: KeyboardEvent): boolean {
+  if (e.ctrlKey || e.metaKey || e.altKey) return false
+  if (isEditableEventTarget(e.target)) return false
+  return e.key === 'r' || e.key === 'R' || e.code === 'KeyR'
+}
+
+export type GridDropResolver = (clientX: number, clientY: number) => { x: number; y: number } | null
+
+const gridDropResolvers = new Set<GridDropResolver>()
+
+export function registerInventoryGridResolver(resolver: GridDropResolver): () => void {
+  gridDropResolvers.add(resolver)
+  return () => {
+    gridDropResolvers.delete(resolver)
+  }
+}
+
+export function resolveInventoryDropCell(
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } | null {
+  for (const resolver of gridDropResolvers) {
+    const hit = resolver(clientX, clientY)
+    if (hit) return hit
+  }
+  return null
+}

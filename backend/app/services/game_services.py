@@ -176,6 +176,8 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
         player_bio: str = "",
     ) -> dict:
         """从世界观配置初始化全新一局游戏（支持玩家自定义地图层数、每层节点数、节点权重与敌人强度）"""
+        self._clear_combat_reward_cache()
+        self._clear_node_render_cache()
         with self._lock:
             tpl = load_world_template(world_id)
             alloc = allocation or dict(DEFAULT_ALLOCATION)
@@ -271,7 +273,25 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 nodes=map_nodes,
                 meta=world_meta,
             )
-            return self.get_snapshot()
+            snapshot = self.get_snapshot()
+            start_node_obj = next((n for n in map_nodes if n.node_id == start_node_id), None)
+            node_map = {n.node_id: n for n in map_nodes}
+            init_neighbors = (
+                [node_map[nid] for nid in start_node_obj.neighbor_nodes if nid in node_map]
+                if start_node_obj is not None
+                else []
+            )
+            init_entities = {e.entity_id: e for e in [player, *cloned_enemies, *spawned_entities]}
+
+        if start_node_obj is not None and init_neighbors:
+            self.prefetch_neighbor_nodes(
+                world_meta=world_meta,
+                current_node=start_node_obj,
+                neighbor_nodes=init_neighbors,
+                all_entities=init_entities,
+                genre=world_meta.get("genre", "暗黑奇幻"),
+            )
+        return snapshot
 
     def init_demo_world(self) -> dict:
         return self.init_world(world_id="dark_forest")
@@ -493,10 +513,45 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 events=events_to_append,
             )
 
-            return {
+            prefetch_enemies: list[Entity] = []
+            if (
+                triggered_event is not None
+                and triggered_event.event_type == EventType.COMBAT
+                and not target_node.event_resolved
+                and not target_node.is_boss_node
+            ):
+                prefetch_enemies = list(self._load_node_enemies(target_node).values())
+
+            neighbor_nodes = [
+                n
+                for nid in target_node.neighbor_nodes
+                if (n := self.store.get_node(nid)) is not None
+            ]
+            latest_entities = {e.entity_id: e for e in self.store.list_entities()}
+
+            result_payload = {
                 "version": new_version,
                 "action_count": new_action_count,
                 "current_node": target_node.model_dump(mode="json"),
                 "triggered_event": triggered_event.model_dump(mode="json") if triggered_event else None,
                 "bonus_dice_event": bonus_dice_event,
             }
+
+        # 释放全局锁后在后台线程异步预生成战斗奖励与相邻节点剧情，避免下次交互阻塞等待 LLM
+        if prefetch_enemies:
+            self.prefetch_combat_rewards(
+                world_meta=world_meta,
+                node=target_node,
+                player=player,
+                enemies=prefetch_enemies,
+            )
+        if neighbor_nodes:
+            self.prefetch_neighbor_nodes(
+                world_meta=world_meta,
+                current_node=target_node,
+                neighbor_nodes=neighbor_nodes,
+                all_entities=latest_entities,
+                genre=genre,
+            )
+
+        return result_payload
