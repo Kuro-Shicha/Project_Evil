@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.diff import diff_snapshots, extract_rolls
+from app.core.map_generator import generate_layered_map_skeleton
 from app.core.models import (
     Attributes,
     BASE_ATTR_VALUE,
@@ -14,15 +15,20 @@ from app.core.models import (
 )
 from app.core.rag import ingest_lore_document, retrieve_game_context
 from app.core.world_loader import (
+    WorldConflictError,
+    WorldTemplate,
+    compute_template_digest,
     delete_world_template,
-    list_world_templates,
+    list_world_templates_with_diagnostics,
     load_world_template,
+    patch_world_template,
     save_world_template,
     validate_world_id,
 )
 from app.database.store import ConcurrencyError
 from app.runtime import build_character_profile_dict, service, store
 from app.services.combat_log import build_minimal_combat_log, is_snapshot_in_combat
+from app.services.scenario_service import validate_scenario_on_map
 
 _T = TypeVar("_T")
 
@@ -74,7 +80,10 @@ class CharacterPreviewRequest(BaseModel):
 @router.get("/snapshot")
 def get_snapshot():
     """获取 SQLite 权威世界快照（页面初始化与 F5 刷新直接调用）"""
-    return service.get_snapshot()
+    try:
+        return service.get_snapshot()
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.post("/new")
@@ -103,15 +112,26 @@ def start_new_game(req: NewGameRequest):
             player_bio=player_bio,
         )
         return {"status": "started", "snapshot": snapshot}
+    except WorldConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/reset")
 def reset_game():
-    """在当前剧本下快速重置一局（保留当前角色姓名与基础属性分配）"""
-    cur_world = store.get_world() or {}
-    world_id = (cur_world.get("meta") or {}).get("world_id", "dark_forest")
+    """在当前剧本下快速重置一局（保留当前角色姓名与基础属性分配；原实例已删除则返回 409）"""
+    cur_world = store.get_world()
+    if cur_world is None:
+        raise HTTPException(status_code=409, detail="当前没有可重置的活动对局，请先新建或选择世界")
+    cur_meta = cur_world.get("meta") or {}
+    world_id = str(cur_meta.get("world_id") or "")
+    inst = store.get_world_instance(world_id) if world_id else None
+    if inst is not None and inst.get("is_deleted"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"原世界模板「{world_id}」已从世界库移除，无法直接重开，请选择其他世界开始新局",
+        )
     cur_player = store.get_entity("player_1")
     player_name = cur_player.name if cur_player else "无名旅者"
     allocation = None
@@ -122,15 +142,19 @@ def reset_game():
         if sum(raw_alloc.values()) == TOTAL_ALLOCATION_POINTS:
             allocation = raw_alloc
     starter_skill = cur_player.skills[0] if (cur_player and cur_player.skills) else None
-    cur_map_config = (cur_world.get("meta") or {}).get("map_config")
-    snapshot = service.init_world(
-        world_id=world_id,
-        player_name=player_name,
-        allocation=allocation,
-        use_random_map=True,
-        map_config=cur_map_config,
-        starter_skill=starter_skill,
-    )
+    cur_map_config = cur_meta.get("map_config")
+    use_random = bool(cur_meta.get("use_random_map", True))
+    try:
+        snapshot = service.init_world(
+            world_id=world_id,
+            player_name=player_name,
+            allocation=allocation,
+            use_random_map=use_random,
+            map_config=cur_map_config if use_random else None,
+            starter_skill=starter_skill,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     return {"status": "reset", "snapshot": snapshot}
 
 
@@ -180,12 +204,28 @@ class LoreDocumentCreate(BaseModel):
     visibility: str = Field(default="public", pattern="^(public|gm_only)$")
 
 
+def _resolve_current_instance_id(world_id: str) -> str:
+    inst = store.get_world_instance(world_id)
+    if inst is not None and not inst.get("is_deleted"):
+        return inst["instance_id"]
+    try:
+        tpl = load_world_template(world_id)
+        synced = store.sync_world_instance(world_id, compute_template_digest(tpl))
+        return synced["instance_id"]
+    except Exception:
+        return ""
+
+
 @router.get("/worlds/{world_id}/lore")
 def list_world_lore(world_id: str):
-    """查询指定世界观下已入库的世界书/Lorebook 切片（不含原始向量字节）"""
-    chunks = store.list_knowledge_chunks(world_id)
+    """查询指定世界观当前实例下已入库的世界书/Lorebook 切片（不含原始向量字节）"""
+    inst_id = _resolve_current_instance_id(world_id)
+    chunks = store.list_knowledge_chunks(
+        world_id, instance_id=inst_id if inst_id else None
+    )
     return {
         "world_id": world_id,
+        "instance_id": inst_id,
         "chunks": [
             {
                 "chunk_id": c["chunk_id"],
@@ -204,21 +244,32 @@ def list_world_lore(world_id: str):
 
 @router.post("/worlds/{world_id}/lore")
 def upsert_world_lore(world_id: str, req: LoreDocumentCreate):
-    """导入/更新世界观设定文档：自动按 Markdown 切分、向量化并持久化"""
+    """导入/更新世界观设定文档：按实例隔离并递增版本，自动按 Markdown 切分、向量化并持久化"""
+    inst_id = _resolve_current_instance_id(world_id)
     result = ingest_lore_document(
         store,
         world_id=world_id,
         doc_name=req.doc_name.strip(),
         content=req.content,
         visibility=req.visibility,
+        instance_id=inst_id,
     )
+    if inst_id:
+        store.sync_world_instance(world_id, "", bump_revision=True)
     return result
 
 
 @router.delete("/worlds/{world_id}/lore")
 def delete_world_lore(world_id: str, doc_name: str | None = None):
-    """删除指定世界观下的全部或单篇世界书切片"""
-    deleted = store.delete_knowledge_chunks(world_id=world_id, doc_name=doc_name)
+    """删除指定世界观当前实例下的全部或单篇世界书切片"""
+    inst_id = _resolve_current_instance_id(world_id)
+    deleted = store.delete_knowledge_chunks(
+        world_id=world_id,
+        doc_name=doc_name,
+        instance_id=inst_id if inst_id else None,
+    )
+    if deleted > 0 and inst_id:
+        store.sync_world_instance(world_id, "", bump_revision=True)
     return {"world_id": world_id, "doc_name": doc_name, "deleted_count": deleted}
 
 
@@ -279,31 +330,105 @@ def delete_character(profile_id: str):
 
 @router.get("/worlds")
 def get_worlds():
-    """获取所有可用的外部世界观剧本插件列表"""
-    return {"worlds": list_world_templates()}
+    """获取所有可用的外部世界观剧本插件列表与损坏文件诊断"""
+    summaries, diagnostics = list_world_templates_with_diagnostics()
+    enriched: list[dict[str, Any]] = []
+    for item in summaries:
+        inst = store.sync_world_instance(item["world_id"], item.get("content_digest", ""))
+        enriched.append(
+            {
+                **item,
+                "instance_id": inst["instance_id"],
+                "revision": inst["revision"],
+            }
+        )
+    return {"worlds": enriched, "diagnostics": diagnostics}
+
+
+@router.post("/worlds/validate")
+def validate_world_draft(raw_template: dict[str, Any]):
+    """只读试跑校验：校验模板 Schema、地图连通性、规则锚点与可达路线/反例（不创建对局、不调用 LLM）。"""
+    try:
+        tpl = WorldTemplate.model_validate(raw_template)
+    except Exception as e:
+        return {
+            "valid": False,
+            "unverified": False,
+            "errors": [{"path": "template", "message": str(e)}],
+            "warnings": [],
+            "routes": [],
+            "counterexamples": [],
+            "flag_sources": {},
+        }
+
+    if tpl.scenario is None:
+        return {
+            "valid": True,
+            "unverified": False,
+            "errors": [],
+            "warnings": ["未配置自定义规则，将使用默认通关条件（清空终局首领节点）。"],
+            "routes": [
+                {
+                    "ending_id": "default_boss_clear",
+                    "ending_label": "清空终局首领节点",
+                    "trigger": "boss_cleared",
+                    "steps": ["move:boss_node", "clear_boss"],
+                }
+            ],
+            "counterexamples": [],
+            "flag_sources": {},
+        }
+
+    if tpl.nodes:
+        nodes, _, start_id = service._build_map_from_template(
+            tpl.nodes, tpl.enemies, tpl.start_node_id or tpl.nodes[0].node_id
+        )
+        is_dynamic = False
+    else:
+        nodes, _, start_id = generate_layered_map_skeleton(
+            preset_enemies=tpl.enemies,
+            map_config=tpl.map_config,
+        )
+        is_dynamic = True
+
+    return validate_scenario_on_map(
+        tpl.scenario,
+        nodes,
+        start_id,
+        is_dynamic_map=is_dynamic,
+    )
 
 
 @router.get("/worlds/{world_id}")
 def get_world_detail(world_id: str):
-    """获取单个世界观剧本的完整 JSON 数据（用于主界面编辑）"""
+    """获取单个世界观剧本的完整 JSON 数据与当前版本（用于编辑与导出）"""
     try:
         validate_world_id(world_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     try:
         tpl = load_world_template(world_id)
-        return {"world": tpl.model_dump(mode="json")}
+        digest = compute_template_digest(tpl)
+        inst = store.sync_world_instance(tpl.world_id, digest)
+        return {
+            "world": tpl.model_dump(mode="json"),
+            "instance_id": inst["instance_id"],
+            "revision": inst["revision"],
+            "content_digest": digest,
+        }
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.post("/worlds/upload")
-def upload_world_template(raw_template: dict[str, Any]):
-    """新建或热加载持久化一个世界观剧本 JSON（带 Schema 与 BFS 连通性校验）"""
+def upload_world_template(raw_template: dict[str, Any], replace: bool = False):
+    """新建或显式替换世界观剧本 JSON（默认仅新建，ID 冲突返回 409）。"""
     try:
-        tpl = save_world_template(raw_template)
+        tpl = save_world_template(raw_template, create_only=not replace)
+        digest = compute_template_digest(tpl)
+        inst = store.sync_world_instance(tpl.world_id, digest, create_new=False)
         return {
-            "status": "loaded",
+            "status": "replaced" if replace else "loaded",
             "world": {
                 "world_id": tpl.world_id,
                 "title": tpl.title,
@@ -311,34 +436,98 @@ def upload_world_template(raw_template: dict[str, Any]):
                 "goal": tpl.goal,
                 "node_count": len(tpl.nodes),
                 "enemy_count": len(tpl.enemies),
+                "has_scenario": tpl.scenario is not None,
+                "has_static_map": bool(tpl.nodes),
                 "map_config": tpl.map_config.model_dump(mode="json"),
+                "instance_id": inst["instance_id"],
+                "revision": inst["revision"],
+                "content_digest": digest,
             },
         }
+    except WorldConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
+        raise HTTPException(status_code=400, detail=f"剧本校验失败: {e}")
+
+
+@router.patch("/worlds/{world_id}")
+def patch_world_endpoint(world_id: str, raw_patch: dict[str, Any]):
+    """局部更新世界观剧本：保留未提交字段（如 nodes / enemies / scenario），支持 expected_revision 并发校验。"""
+    payload = dict(raw_patch)
+    expected_rev = payload.pop("expected_revision", None)
+    if expected_rev is not None:
+        cur_inst = store.get_world_instance(world_id)
+        if cur_inst is not None and not cur_inst.get("is_deleted"):
+            if int(expected_rev) != int(cur_inst["revision"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"剧本版本冲突（期望 revision={expected_rev}，当前 {cur_inst['revision']}），请刷新后重试",
+                )
+    try:
+        tpl = patch_world_template(world_id, payload)
+        digest = compute_template_digest(tpl)
+        inst = store.sync_world_instance(world_id, digest)
+        return {
+            "status": "updated",
+            "world": tpl.model_dump(mode="json"),
+            "instance_id": inst["instance_id"],
+            "revision": inst["revision"],
+            "content_digest": digest,
+        }
+    except WorldConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=f"剧本校验失败: {e}")
 
 
 @router.put("/worlds/{world_id}")
 def update_world_template(world_id: str, raw_template: dict[str, Any]):
-    """编辑并覆盖指定的世界观剧本 JSON"""
-    raw_template["world_id"] = world_id
+    """整份替换指定的世界观剧本 JSON（支持 expected_revision 并发校验）"""
+    payload = dict(raw_template)
+    expected_rev = payload.pop("expected_revision", None)
+    if expected_rev is not None:
+        cur_inst = store.get_world_instance(world_id)
+        if cur_inst is not None and not cur_inst.get("is_deleted"):
+            if int(expected_rev) != int(cur_inst["revision"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"剧本版本冲突（期望 revision={expected_rev}，当前 {cur_inst['revision']}），请刷新后重试",
+                )
+    payload["world_id"] = world_id
     try:
-        tpl = save_world_template(raw_template)
-        return {"status": "updated", "world": tpl.model_dump(mode="json")}
+        tpl = save_world_template(payload, create_only=False)
+        digest = compute_template_digest(tpl)
+        inst = store.sync_world_instance(world_id, digest)
+        return {
+            "status": "updated",
+            "world": tpl.model_dump(mode="json"),
+            "instance_id": inst["instance_id"],
+            "revision": inst["revision"],
+            "content_digest": digest,
+        }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"剧本校验失败: {e}")
 
 
 @router.delete("/worlds/{world_id}")
 def remove_world_template(world_id: str):
-    """删除指定的世界观剧本插件"""
+    """删除指定的世界观剧本插件（不级联删除进行中对局冻结的资料）"""
     try:
         deleted = delete_world_template(world_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail=f"未找到剧本: {world_id}")
-    return {"status": "deleted", "world_id": world_id}
+    store.mark_world_instance_deleted(world_id)
+    cur_world = store.get_world() or {}
+    is_active = (cur_world.get("meta") or {}).get("world_id") == world_id
+    return {
+        "status": "deleted",
+        "world_id": world_id,
+        "active_run_affected": is_active,
+        "active_run_can_continue": is_active,
+        "can_restart": False,
+    }
 
 
 # ==================== 物品栏 & 战利品拾取 ====================
@@ -368,6 +557,13 @@ class CombatAttackRequest(BaseModel):
 
 class EventChoiceRequest(BaseModel):
     choice_id: str = Field(..., min_length=1, description="事件方案 ID")
+
+
+class ScenarioChoiceRequest(BaseModel):
+    run_id: str = Field(..., min_length=1, description="当前对局 ID")
+    expected_version: int = Field(..., ge=0, description="预期状态版本号（防重放与并发冲突）")
+    event_id: str = Field(..., min_length=1, description="事件 ID，终点主动结局使用 $ending")
+    choice_id: str = Field(..., min_length=1, description="选项 ID")
 
 
 class TownActionRequest(BaseModel):
@@ -538,6 +734,24 @@ def pick_skill_reward(req: SkillRewardPickRequest):
             skill_id=req.skill_id,
             replace_skill_id=req.replace_skill_id,
         )
+    )
+
+
+@router.post("/scenario/choice")
+def resolve_scenario_choice_endpoint(req: ScenarioChoiceRequest):
+    """执行 V0.2 声明式剧情选择或终局选择 ($ending)，校验 run_id 与 expected_version。"""
+    return _execute_logged_action(
+        lambda: service.resolve_scenario_choice(
+            event_id=req.event_id,
+            choice_id=req.choice_id,
+            run_id=req.run_id,
+            expected_version=req.expected_version,
+        ),
+        log_key="scenario_log",
+        log_role="dm",
+        summary_fn=lambda res: str(res.get("summary") or f"处理剧情事件 {req.event_id}"),
+        include_rolls=False,
+        persist_changes_in_log=True,
     )
 
 

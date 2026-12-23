@@ -46,16 +46,18 @@ def _make_env(tmp_path: Path, llm_provider=None) -> tuple[GameStore, GameService
 
 
 def test_fog_of_war_blocks_unvisited_nodes_and_gm_lore_for_player(tmp_path: Path):
-    store, _ = _make_env(tmp_path)
+    store, svc = _make_env(tmp_path)
     cfg = EmbeddingConfig(provider="disabled")
+    inst_id = (store.get_world() or {}).get("meta", {}).get("instance_id", "")
 
-    # 写入一条 gm_only 世界书与一条 public 世界书
+    # 写入一条 gm_only 世界书与一条 public 世界书，并重开一局冻结最新世界书版本
     ingest_lore_document(
         store,
         world_id="dark_forest",
         doc_name="暗线设定.md",
         content="# 祭坛暗线\n哥布林首领格鲁克其实受控于深渊低语石。",
         visibility="gm_only",
+        instance_id=inst_id,
         embedding_config=cfg,
     )
     ingest_lore_document(
@@ -64,8 +66,10 @@ def test_fog_of_war_blocks_unvisited_nodes_and_gm_lore_for_player(tmp_path: Path
         doc_name="边陲常识.md",
         content="# 边陲传闻\n老汤姆经营的起点酒馆是冒险者交换情报的据点。",
         visibility="public",
+        instance_id=inst_id,
         embedding_config=cfg,
     )
+    svc.init_world(world_id="dark_forest")
 
     # 玩家在起点酒馆（node_1，唯一 visited=True 节点），询问未探索节点 node_6（哥布林祭坛）与 gm_only 暗线
     player_hits = retrieve_game_context(
@@ -90,9 +94,10 @@ def test_fog_of_war_blocks_unvisited_nodes_and_gm_lore_for_player(tmp_path: Path
 
 
 def test_hybrid_rrf_retrieves_semantic_match_without_lexical_overlap(tmp_path: Path):
-    store, _ = _make_env(tmp_path)
+    store, svc = _make_env(tmp_path)
     stub_emb = _StubSemanticEmbeddingService()
     cfg = EmbeddingConfig(provider="local", model="stub-semantic-v1")
+    inst_id = (store.get_world() or {}).get("meta", {}).get("instance_id", "")
 
     ingest_lore_document(
         store,
@@ -100,9 +105,11 @@ def test_hybrid_rrf_retrieves_semantic_match_without_lexical_overlap(tmp_path: P
         doc_name="锻造志.md",
         content="# 符文锻造\n矮人大师用星陨铁打造出可以破除腐化护甲的武器。",
         visibility="public",
+        instance_id=inst_id,
         embedding_service=stub_emb,
         embedding_config=cfg,
     )
+    svc.init_world(world_id="dark_forest")
 
     # Query 与正文几乎没有字面重合，仅在语义向量上同属“古代工艺/黑铁”维度
     hits = retrieve_game_context(
@@ -122,6 +129,7 @@ def test_switching_chat_llm_and_reset_preserves_lorebook_rag(tmp_path: Path):
     store, svc = _make_env(tmp_path)
     stub_emb = _StubSemanticEmbeddingService()
     cfg = EmbeddingConfig(provider="local", model="stub-semantic-v1")
+    inst_id = (store.get_world() or {}).get("meta", {}).get("instance_id", "")
 
     ingest_lore_document(
         store,
@@ -129,9 +137,11 @@ def test_switching_chat_llm_and_reset_preserves_lorebook_rag(tmp_path: Path):
         doc_name="边陲设定.md",
         content="# 古代工艺\n黑铁矿脉隐藏在北方裂谷之下。",
         visibility="public",
+        instance_id=inst_id,
         embedding_service=stub_emb,
         embedding_config=cfg,
     )
+    svc.init_world(world_id="dark_forest")
     store.save_memory_fact(
         {
             "fact_id": "fact_1",

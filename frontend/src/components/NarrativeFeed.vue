@@ -39,6 +39,8 @@ const isVictory = computed(() => store.isVictory)
 const isEnded = computed(() => store.isGameEnded)
 const currentNode = computed(() => store.snapshot?.current_node ?? null)
 const activeEvent = computed(() => currentNode.value?.active_event ?? null)
+const pendingScenario = computed(() => store.pendingScenarioEvent)
+const scenarioQuests = computed(() => store.scenarioQuests)
 const playerSupplies = computed(() => store.snapshot?.player?.supplies ?? 0)
 const playerGold = computed(() => store.snapshot?.player?.gold ?? 0)
 const upgradableSkills = computed(() =>
@@ -107,6 +109,66 @@ function useHint(hint: string) {
         <span v-else class="font-mono-rpg text-[10.5px] text-[#1a1c2c]/60">
           {{ store.feed.length }} 条记录
         </span>
+      </div>
+
+      <!-- V0.2 任务进度条（仅自定义规则世界展示） -->
+      <div
+        v-if="scenarioQuests.length > 0"
+        class="border-t-2 border-[#1a1c2c]/20 bg-white px-4 py-1.5"
+      >
+        <div class="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+          <span class="font-bold text-[#1a1c2c]/60">任务:</span>
+          <span
+            v-for="q in scenarioQuests"
+            :key="q.id"
+            class="border border-[#1a1c2c] px-1.5 py-0.5 font-bold"
+            :class="
+              q.status === 'completed'
+                ? 'bg-[#00e436] text-[#1a1c2c]'
+                : q.status === 'missed'
+                  ? 'bg-[#c2c3c7] text-[#1a1c2c]/70 line-through'
+                  : 'bg-[#ffec27]/60 text-[#1a1c2c]'
+            "
+            :title="q.description || q.title"
+          >
+            {{ q.title }}
+          </span>
+        </div>
+      </div>
+
+      <!-- V0.2 声明式剧情事件 / 终局抉择卡片（阻塞移动直至选择完成） -->
+      <div
+        v-if="pendingScenario && !isEnded"
+        class="border-t-2 border-[#1a1c2c] px-4 py-2.5"
+        :class="pendingScenario.is_ending ? 'bg-[#ffec27]/35' : 'bg-[#29adff]/15'"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-serif-rpg text-xs font-bold text-[#1a1c2c]">
+            {{ pendingScenario.is_ending ? '终局抉择' : '剧情事件' }} · {{ pendingScenario.title }}
+          </span>
+          <span
+            class="border border-[#1a1c2c] px-1.5 py-0.5 text-[10px] font-bold"
+            :class="pendingScenario.is_ending ? 'bg-[#ffec27] text-[#1a1c2c]' : 'bg-[#29adff] text-white'"
+          >
+            必选
+          </span>
+        </div>
+        <p v-if="pendingScenario.description" class="mt-1 text-[11px] leading-relaxed text-[#1a1c2c]/80">
+          {{ pendingScenario.description }}
+        </p>
+        <div class="mt-2 flex flex-wrap gap-2">
+          <button
+            v-for="ch in pendingScenario.choices"
+            :key="ch.id"
+            type="button"
+            :disabled="store.isCombatActing || store.isStreaming"
+            class="crpg-btn-brass px-3 py-1 text-[11px] disabled:opacity-40"
+            :title="ch.description || ch.label"
+            @click="store.chooseScenarioOption(pendingScenario.event_id, ch.id)"
+          >
+            {{ ch.label }}
+          </button>
+        </div>
       </div>
 
       <!-- 常驻当前节点随机事件提示栏 -->

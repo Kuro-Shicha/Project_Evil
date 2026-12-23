@@ -117,10 +117,11 @@ def ingest_lore_document(
     doc_name: str,
     content: str,
     visibility: str = "public",
+    instance_id: str = "",
     embedding_service: EmbeddingService | None = None,
     embedding_config: EmbeddingConfig | None = None,
 ) -> dict[str, Any]:
-    """切分、向量化并持久化世界书文档到 SQLite（支持无 Embedding 时纯文本落盘）"""
+    """切分、向量化并持久化世界书文档到 SQLite（支持按 instance_id 隔离与无 Embedding 时纯文本落盘）"""
     chunks = split_lore_markdown(
         content,
         world_id=world_id,
@@ -129,6 +130,15 @@ def ingest_lore_document(
     )
     if not chunks:
         return {"world_id": world_id, "doc_name": doc_name, "chunk_count": 0, "embedded": False}
+
+    # 为同一世界不同实例生成互不冲突的 chunk_id
+    for chunk in chunks:
+        chunk["instance_id"] = instance_id
+        if instance_id:
+            digest = hashlib.sha1(
+                f"{instance_id}:{doc_name}:{chunk['chunk_id']}".encode("utf-8")
+            ).hexdigest()[:12]
+            chunk["chunk_id"] = f"lore_{world_id}_{digest}"
 
     cfg = embedding_config or load_embedding_config(store)
     emb_svc = embedding_service or get_embedding_service()
@@ -147,10 +157,15 @@ def ingest_lore_document(
             chunk["embedding_dim"] = 0
             chunk["embedding_blob"] = None
 
-    store.delete_knowledge_chunks(world_id=world_id, doc_name=doc_name)
+    store.delete_knowledge_chunks(
+        world_id=world_id,
+        doc_name=doc_name,
+        instance_id=instance_id if instance_id else None,
+    )
     saved = store.save_knowledge_chunks(chunks)
     return {
         "world_id": world_id,
+        "instance_id": instance_id,
         "doc_name": doc_name,
         "chunk_count": saved,
         "embedded": embedded,
@@ -625,7 +640,20 @@ def retrieve_game_context(
     nodes = store.list_nodes()
     logs = store.list_narrative_logs(limit=80)
     visibilities = ("public",) if scope == "player" else ("public", "gm_only")
-    chunks = store.list_knowledge_chunks(world_id, visibilities=visibilities) if world_id else []
+    run_id = str(meta.get("run_id") or "")
+    lore_frozen = bool(meta.get("lore_frozen"))
+    if run_id and lore_frozen:
+        # 活跃对局严格读取开局冻结的世界书快照，隔离后续模板/世界书修改与删除
+        chunks = store.list_run_lore_chunks(run_id, visibilities=visibilities)
+    elif world_id:
+        inst_id = meta.get("instance_id")
+        chunks = store.list_knowledge_chunks(
+            world_id,
+            instance_id=str(inst_id) if inst_id else None,
+            visibilities=visibilities,
+        )
+    else:
+        chunks = []
     facts = store.list_memory_facts(limit=100)
 
     retriever = GameKnowledgeRetriever()

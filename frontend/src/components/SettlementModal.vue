@@ -31,6 +31,8 @@ const worldState = computed(() => store.snapshot?.world ?? null)
 const currentNode = computed(() => store.snapshot?.current_node ?? null)
 const allNodes = computed(() => store.snapshot?.all_nodes ?? [])
 const isVictory = computed(() => store.isVictory)
+const finalEnding = computed(() => store.snapshot?.scenario?.final_ending ?? null)
+const keyChoices = computed(() => store.snapshot?.scenario?.key_choices ?? [])
 
 const visitedCount = computed(() => allNodes.value.filter((n) => n.visited).length)
 const resolvedCount = computed(() => allNodes.value.filter((n) => n.event_resolved).length)
@@ -107,8 +109,11 @@ function handleBackHome() {
             <Skull v-else class="h-8 w-8 text-white" />
           </div>
           <h2 class="font-serif-rpg mt-4 text-2xl font-bold tracking-[0.14em] text-[#1a1c2c]">
-            {{ isVictory ? '冒险通关' : '角色已阵亡' }}
+            {{ isVictory ? (finalEnding?.label || '冒险通关') : '角色已阵亡' }}
           </h2>
+          <p v-if="isVictory && finalEnding?.description" class="mt-2 max-w-md text-xs leading-relaxed text-[#1a1c2c]/80">
+            {{ finalEnding.description }}
+          </p>
           <p class="mt-1.5 text-xs text-[#1a1c2c]/60">
             <strong class="text-[#1a1c2c]">{{ player.name }}</strong>
             {{ isVictory ? '征服了' : '倒在了' }}
@@ -191,6 +196,18 @@ function handleBackHome() {
                 <span class="font-bold text-[#1a1c2c]">
                   {{ player.effective_attributes[key] }}
                 </span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="keyChoices.length > 0"
+            class="border-2 border-[#1a1c2c] bg-[#f4f4f0] p-3"
+          >
+            <div class="mb-1.5 text-[11px] font-bold text-[#1a1c2c]">关键抉择</div>
+            <div class="space-y-1 text-xs text-[#1a1c2c]/80">
+              <div v-for="kc in keyChoices" :key="kc.event_id">
+                <span class="font-bold text-[#1a1c2c]">{{ kc.event_title }}：</span>{{ kc.choice_label }}
               </div>
             </div>
           </div>
