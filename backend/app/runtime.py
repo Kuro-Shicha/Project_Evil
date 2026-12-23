@@ -8,6 +8,7 @@ from langchain_openai import ChatOpenAI
 
 from app.agent.prompts import NARRATOR_PROMPT
 from app.core.models import Attributes, DEFAULT_ALLOCATION, calculate_derived_vitals
+from app.core.world_loader import list_world_templates
 from app.database.store import GameStore
 from app.services.game_services import GameService
 
@@ -121,8 +122,16 @@ def ensure_initialized(
     svc = target_service or service
     world = st.get_world()
     if world is None:
-        logger.info("未检测到现有存档，初始化默认世界剧本")
-        svc.init_demo_world()
+        available = list_world_templates()
+        if available:
+            preferred = next(
+                (w["world_id"] for w in available if w["world_id"] == "dark_forest"),
+                available[0]["world_id"],
+            )
+            logger.info("未检测到现有存档，初始化世界剧本: %s", preferred)
+            svc.init_world(world_id=preferred)
+        else:
+            logger.info("世界库为空，跳过自动开局，等待玩家在主界面新建或导入世界")
 
     if not st.list_character_profiles():
         st.save_character_profile(

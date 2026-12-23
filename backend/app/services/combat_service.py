@@ -31,9 +31,14 @@ from app.services.rules.combat_rules import (
     run_enemy_phase as _rule_run_enemy_phase,
     split_initiative as _rule_split_initiative,
 )
+from app.core.scenario_models import ScenarioConfig
 from app.services.rules.entity_rules import (
     reset_combat_skill_state as _rule_reset_combat_skill_state,
     tick_skill_cooldowns as _rule_tick_skill_cooldowns,
+)
+from app.services.scenario_service import (
+    evaluate_quests,
+    has_eligible_boss_ending,
 )
 
 
@@ -227,13 +232,30 @@ class CombatMixin:
         all_dead = bool(node_enemy_map) and all(not e.is_alive for e in node_enemy_map.values())
         victory_now = False
         is_elite = current_node.risk_level == "elite" or current_node.special_tag == "elite"
+        world_meta = world.get("meta") or {}
         if all_dead and not current_node.event_resolved:
             evt.resolved = True
             current_node.active_event = evt
             current_node.event_resolved = True
             self._reset_combat_skill_state(player)
             if current_node.is_boss_node and player.is_alive:
-                victory_now = True
+                raw_scenario = world_meta.get("scenario_config")
+                raw_runtime = world_meta.get("scenario_runtime")
+                if isinstance(raw_scenario, dict) and isinstance(raw_runtime, dict):
+                    sc_cfg = ScenarioConfig.model_validate(raw_scenario)
+                    boss_end = has_eligible_boss_ending(raw_runtime, sc_cfg)
+                    if boss_end is not None:
+                        victory_now = True
+                        raw_runtime["ending_id"] = boss_end.id
+                        raw_runtime["pending_event"] = None
+                        raw_runtime["quests"] = evaluate_quests(
+                            sc_cfg,
+                            set(raw_runtime.get("flags") or []),
+                            game_ended=True,
+                        )
+                        world["meta"] = {**world_meta, "scenario_runtime": raw_runtime}
+                else:
+                    victory_now = True
 
         # 击败敌人发放远征金币（普通 +25 / 精英 +55 / 首领 +100）
         if newly_killed and player.is_player and player.is_alive:

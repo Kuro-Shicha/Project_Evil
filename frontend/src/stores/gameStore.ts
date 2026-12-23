@@ -21,11 +21,12 @@ import {
   fetchLLMConfigs,
   fetchSnapshot,
   fetchSuggestions,
-  fetchWorlds,
+  fetchWorldsWithDiagnostics,
   learnPendingSkill,
   leaveShop,
   moveInventoryItem,
   moveToNode as apiMoveToNode,
+  patchWorldTemplate,
   pickSkillReward,
   pickTreasure,
   placeLootItem,
@@ -34,10 +35,10 @@ import {
   startNewGame,
   streamAction,
   submitEventChoice,
+  submitScenarioChoice,
   submitTownAction,
   updateCharacter,
   updateLLMConfig,
-  updateWorldTemplate,
   uploadWorldTemplate,
   useInventoryItem,
 } from '../api/client'
@@ -51,6 +52,7 @@ import type {
   LLMConfigItem,
   MapGenConfig,
   TurnResultPayload,
+  WorldDiagnostic,
   WorldTemplateSummary,
 } from '../types/game'
 
@@ -67,6 +69,7 @@ export const useGameStore = defineStore('game', () => {
 
   const snapshot = ref<GameSnapshot | null>(null)
   const worlds = ref<WorldTemplateSummary[]>([])
+  const worldDiagnostics = ref<WorldDiagnostic[]>([])
   const characters = ref<CharacterProfile[]>([])
   const llmConfigs = ref<LLMConfigItem[]>([])
 
@@ -91,6 +94,13 @@ export const useGameStore = defineStore('game', () => {
       snapshot.value?.game_status === 'defeat' || snapshot.value?.player?.is_alive === false,
   )
   const isGameEnded = computed(() => isVictory.value || isDefeat.value)
+  const pendingScenarioEvent = computed(
+    () => snapshot.value?.scenario?.pending_event ?? null,
+  )
+  const scenarioQuests = computed(() => snapshot.value?.scenario?.quests ?? [])
+  const scenarioEnding = computed(
+    () => snapshot.value?.scenario?.final_ending ?? null,
+  )
 
   const isCombatActive = computed(() => {
     const snap = snapshot.value
@@ -204,11 +214,19 @@ export const useGameStore = defineStore('game', () => {
 
     const getTurn = () => combatTurnLogs.value.find((t) => t.id === turnId)
 
+    const expectedRunId = snapshot.value?.run_id ?? snapshot.value?.world_meta?.run_id ?? null
+
     try {
       await streamAction(
         text,
         {
           onTurnResult(payload) {
+            if (
+              expectedRunId &&
+              (snapshot.value?.run_id ?? snapshot.value?.world_meta?.run_id ?? null) !== expectedRunId
+            ) {
+              return
+            }
             const turn = getTurn()
             if (!turn) return
             turn.rolls = payload.rolls ?? []
@@ -307,6 +325,34 @@ export const useGameStore = defineStore('game', () => {
       _recordCombatAction(`技能·${skill?.name ?? skillId}`, resp)
     } catch (err) {
       combatError.value = err instanceof Error ? err.message : '释放技能失败'
+    } finally {
+      isCombatActing.value = false
+    }
+  }
+
+  async function chooseScenarioOption(eventId: string, choiceId: string) {
+    if (isStreaming.value || isCombatActing.value || !snapshot.value) return
+    const runId = snapshot.value.run_id ?? snapshot.value.world_meta?.run_id ?? ''
+    const expectedVersion = snapshot.value.world.version
+    isCombatActing.value = true
+    connectionError.value = null
+    try {
+      const resp = await submitScenarioChoice({
+        run_id: runId,
+        expected_version: expectedVersion,
+        event_id: eventId,
+        choice_id: choiceId,
+      })
+      snapshot.value = resp.snapshot
+      if (resp.scenario_log) {
+        feed.value.push(resp.scenario_log)
+      }
+      lastTurnFx.value = {
+        seq: Date.now(),
+        stateChanges: resp.state_changes ?? [],
+      }
+    } catch (err) {
+      connectionError.value = err instanceof Error ? err.message : '提交剧情选择失败'
     } finally {
       isCombatActing.value = false
     }
@@ -487,21 +533,22 @@ export const useGameStore = defineStore('game', () => {
     isLoading.value = true
     connectionError.value = null
     try {
-      const [snap, history, worldList, charList, llmData] = await Promise.all([
-        fetchSnapshot(),
+      const [snap, history, worldRes, charList, llmData] = await Promise.all([
+        fetchSnapshot().catch(() => null as GameSnapshot | null),
         fetchHistory().catch(() => [] as FeedItem[]),
-        fetchWorlds(),
+        fetchWorldsWithDiagnostics(),
         fetchCharacters(),
         fetchLLMConfigs(),
       ])
       snapshot.value = snap
-      worlds.value = worldList
+      worlds.value = worldRes.worlds
+      worldDiagnostics.value = worldRes.diagnostics
       characters.value = charList
       llmConfigs.value = llmData.configs
 
       if (history.length > 0) {
         feed.value = history
-      } else if (feed.value.length === 0 && snap.current_node) {
+      } else if (feed.value.length === 0 && snap?.current_node) {
         feed.value.push(buildIntroFeedItem(snap.current_node, 'init'))
       }
     } catch (err) {
@@ -515,7 +562,9 @@ export const useGameStore = defineStore('game', () => {
   }
 
   async function loadWorlds() {
-    worlds.value = await fetchWorlds()
+    const res = await fetchWorldsWithDiagnostics()
+    worlds.value = res.worlds
+    worldDiagnostics.value = res.diagnostics
   }
 
   async function loadCharacters() {
@@ -548,11 +597,15 @@ export const useGameStore = defineStore('game', () => {
 
   // ---------- 世界观 CRUD ----------
 
-  async function saveWorld(rawTemplate: Record<string, unknown>, existingWorldId?: string) {
+  async function saveWorld(
+    rawTemplate: Record<string, unknown>,
+    existingWorldId?: string,
+    options?: { replace?: boolean },
+  ) {
     if (existingWorldId) {
-      await updateWorldTemplate(existingWorldId, rawTemplate)
+      await patchWorldTemplate(existingWorldId, rawTemplate)
     } else {
-      await uploadWorldTemplate(rawTemplate)
+      await uploadWorldTemplate(rawTemplate, options)
     }
     await loadWorlds()
   }
@@ -986,6 +1039,7 @@ export const useGameStore = defineStore('game', () => {
     activeView,
     snapshot,
     worlds,
+    worldDiagnostics,
     characters,
     llmConfigs,
     activeLLM,
@@ -1000,6 +1054,9 @@ export const useGameStore = defineStore('game', () => {
     isVictory,
     isDefeat,
     isGameEnded,
+    pendingScenarioEvent,
+    scenarioQuests,
+    scenarioEnding,
     isCombatActive,
     isCombatActing,
     combatError,
@@ -1013,6 +1070,7 @@ export const useGameStore = defineStore('game', () => {
     performCombatSkill,
     performCombatDefend,
     performCombatUseItem,
+    chooseScenarioOption,
     chooseEventOption,
     runTownAction,
     buyShopItem,

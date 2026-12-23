@@ -883,6 +883,7 @@ def evaluate_next_node(state: GameState) -> dict:
         or state.get("status") in ("model_error", "degraded_fallback", "rule_rejected")
         or "error" in result
         or snapshot.get("game_status") in ("victory", "defeat")
+        or isinstance((snapshot.get("scenario") or {}).get("pending_event"), dict)
         or not action.get("continue_after")
     ):
         return {"next_route": "narrate"}

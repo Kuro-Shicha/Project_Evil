@@ -1,8 +1,9 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+import uuid
 
-from sqlalchemy import JSON, Integer, LargeBinary, String, create_engine, event, select, update
+from sqlalchemy import JSON, Boolean, Integer, LargeBinary, String, create_engine, delete, event, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -127,16 +128,48 @@ class AppSettingRow(Base):
 
 
 class KnowledgeChunkRow(Base):
-    """按世界观持久化的静态世界书/Lorebook 切片与向量缓存（不随单局 reset 删除）"""
+    """按世界观实例持久化的静态世界书/Lorebook 切片与向量缓存（不随单局 reset 删除）"""
 
     __tablename__ = "knowledge_chunks"
 
     chunk_id: Mapped[str] = mapped_column(String, primary_key=True)
     world_id: Mapped[str] = mapped_column(String, index=True)
+    instance_id: Mapped[str] = mapped_column(String, index=True, default="")
     doc_name: Mapped[str] = mapped_column(String, default="")
     title: Mapped[str] = mapped_column(String, default="")
     content: Mapped[str] = mapped_column(String, default="")
     visibility: Mapped[str] = mapped_column(String, default="public")  # "public" | "gm_only"
+    embedding_model: Mapped[str] = mapped_column(String, default="")
+    embedding_dim: Mapped[int] = mapped_column(Integer, default=0)
+    embedding_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, default=None)
+    updated_at: Mapped[str] = mapped_column(String, default="")
+
+
+class WorldInstanceRow(Base):
+    """世界库内部实例身份与版本号（区分删除后重建的同名世界，追踪模板与世界书变更）"""
+
+    __tablename__ = "world_instances"
+
+    world_id: Mapped[str] = mapped_column(String, primary_key=True)
+    instance_id: Mapped[str] = mapped_column(String, index=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    content_digest: Mapped[str] = mapped_column(String, default="")
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[str] = mapped_column(String, default="")
+
+
+class RunLoreChunkRow(Base):
+    """单局冻结的世界书切片快照（开局复制后 RAG 只读此表，编辑/删除模板不影响进行中的对局）"""
+
+    __tablename__ = "run_lore_chunks"
+
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    chunk_id: Mapped[str] = mapped_column(String, primary_key=True)
+    world_id: Mapped[str] = mapped_column(String, default="")
+    doc_name: Mapped[str] = mapped_column(String, default="")
+    title: Mapped[str] = mapped_column(String, default="")
+    content: Mapped[str] = mapped_column(String, default="")
+    visibility: Mapped[str] = mapped_column(String, default="public")
     embedding_model: Mapped[str] = mapped_column(String, default="")
     embedding_dim: Mapped[int] = mapped_column(Integer, default=0)
     embedding_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, default=None)
@@ -179,9 +212,22 @@ class GameStore:
                 cursor.execute("PRAGMA busy_timeout=15000")
                 cursor.close()
         Base.metadata.create_all(self.engine)
+        self._ensure_schema_migrations()
+
+    def _ensure_schema_migrations(self) -> None:
+        """为旧版 SQLite 数据库安全补列，避免升级后查询失败。"""
+        with self.engine.begin() as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(knowledge_chunks)")).fetchall()
+            }
+            if cols and "instance_id" not in cols:
+                conn.execute(
+                    text("ALTER TABLE knowledge_chunks ADD COLUMN instance_id VARCHAR DEFAULT ''")
+                )
 
     def reset(self) -> None:
-        """清空当前对局表（保留人物卡库与 LLM 配置库）"""
+        """清空当前对局表（保留人物卡库、世界实例库、世界书与 LLM 配置库）"""
         game_tables = [
             WorldStateRow.__table__,
             EntityRow.__table__,
@@ -189,9 +235,88 @@ class GameStore:
             GameEventRow.__table__,
             NarrativeLogRow.__table__,
             MemoryFactRow.__table__,
+            RunLoreChunkRow.__table__,
         ]
         Base.metadata.drop_all(self.engine, tables=game_tables)
         Base.metadata.create_all(self.engine)
+
+    def replace_active_run(
+        self,
+        *,
+        run_id: str,
+        version: int,
+        action_count: int,
+        current_node_id: str,
+        entities: list[Entity],
+        nodes: list[MapNode],
+        meta: dict[str, Any],
+        events: list[tuple[int, str, dict[str, Any]]] | None = None,
+        run_lore_chunks: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """在单个 SQLite 事务内原子替换活动对局；若任何写入失败，原对局完整保留。"""
+        with Session(self.engine) as session:
+            try:
+                session.execute(delete(GameEventRow))
+                session.execute(delete(NarrativeLogRow))
+                session.execute(delete(MemoryFactRow))
+                session.execute(delete(EntityRow))
+                session.execute(delete(MapNodeRow))
+                session.execute(delete(RunLoreChunkRow))
+                session.execute(delete(WorldStateRow))
+
+                session.add(
+                    WorldStateRow(
+                        id=1,
+                        version=version,
+                        action_count=action_count,
+                        current_node_id=current_node_id,
+                        meta=meta,
+                    )
+                )
+                for ent in entities:
+                    session.add(
+                        EntityRow(
+                            entity_id=ent.entity_id,
+                            is_player=ent.is_player,
+                            data=ent.model_dump(mode="json"),
+                        )
+                    )
+                for node in nodes:
+                    session.add(
+                        MapNodeRow(
+                            node_id=node.node_id,
+                            data=node.model_dump(mode="json"),
+                        )
+                    )
+                for ev_version, ev_type, ev_payload in events or []:
+                    session.add(
+                        GameEventRow(
+                            version=ev_version,
+                            event_type=ev_type,
+                            payload=ev_payload,
+                        )
+                    )
+                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                for ch in run_lore_chunks or []:
+                    session.add(
+                        RunLoreChunkRow(
+                            run_id=run_id,
+                            chunk_id=str(ch["chunk_id"]),
+                            world_id=str(ch.get("world_id", "")),
+                            doc_name=str(ch.get("doc_name", "")),
+                            title=str(ch.get("title", "")),
+                            content=str(ch.get("content", "")),
+                            visibility=str(ch.get("visibility", "public")),
+                            embedding_model=str(ch.get("embedding_model", "")),
+                            embedding_dim=int(ch.get("embedding_dim", 0)),
+                            embedding_blob=ch.get("embedding_blob"),
+                            updated_at=str(ch.get("updated_at") or now),
+                        )
+                    )
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
 
     def commit_turn(
         self,
@@ -599,6 +724,79 @@ class GameStore:
             row = session.get(AgentTraceRow, trace_id)
             return row.data if row else None
 
+    # ---------- WorldInstance CRUD ----------
+
+    @staticmethod
+    def _instance_row_to_dict(row: WorldInstanceRow) -> dict[str, Any]:
+        return {
+            "world_id": row.world_id,
+            "instance_id": row.instance_id,
+            "revision": int(row.revision or 1),
+            "content_digest": row.content_digest or "",
+            "is_deleted": bool(row.is_deleted),
+            "updated_at": row.updated_at or "",
+        }
+
+    def get_world_instance(self, world_id: str) -> dict[str, Any] | None:
+        with Session(self.engine) as session:
+            row = session.get(WorldInstanceRow, world_id)
+            return self._instance_row_to_dict(row) if row is not None else None
+
+    def sync_world_instance(
+        self,
+        world_id: str,
+        content_digest: str,
+        *,
+        create_new: bool = False,
+        bump_revision: bool = False,
+    ) -> dict[str, Any]:
+        """
+        同步世界实例的内部身份与 revision：
+        - 首次登记或已删除后重新创建（create_new / row.is_deleted）时生成全新 instance_id（旧世界书不自动复用）
+        - 外部修改 JSON（content_digest 变化）或显式保存/更新世界书时递增 revision
+        """
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with Session(self.engine) as session:
+            row = session.get(WorldInstanceRow, world_id)
+            if row is None or row.is_deleted or create_new:
+                new_instance_id = f"inst_{uuid.uuid4().hex[:12]}"
+                new_row = WorldInstanceRow(
+                    world_id=world_id,
+                    instance_id=new_instance_id,
+                    revision=1,
+                    content_digest=content_digest,
+                    is_deleted=False,
+                    updated_at=now,
+                )
+                session.merge(new_row)
+                session.commit()
+                return self._instance_row_to_dict(new_row)
+
+            changed = False
+            if content_digest and row.content_digest != content_digest:
+                row.content_digest = content_digest
+                row.revision = int(row.revision or 1) + 1
+                changed = True
+            elif bump_revision:
+                row.revision = int(row.revision or 1) + 1
+                changed = True
+            if changed:
+                row.updated_at = now
+                session.commit()
+            return self._instance_row_to_dict(row)
+
+    def mark_world_instance_deleted(self, world_id: str) -> dict[str, Any] | None:
+        """将世界实例标记为已删除（不级联清除进行中对局冻结的资料）。"""
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with Session(self.engine) as session:
+            row = session.get(WorldInstanceRow, world_id)
+            if row is None:
+                return None
+            row.is_deleted = True
+            row.updated_at = now
+            session.commit()
+            return self._instance_row_to_dict(row)
+
     # ---------- KnowledgeChunk (Lorebook) CRUD ----------
 
     def save_knowledge_chunks(self, chunks: list[dict[str, Any]]) -> int:
@@ -611,6 +809,7 @@ class GameStore:
                     KnowledgeChunkRow(
                         chunk_id=str(item["chunk_id"]),
                         world_id=str(item["world_id"]),
+                        instance_id=str(item.get("instance_id", "")),
                         doc_name=str(item.get("doc_name", "")),
                         title=str(item.get("title", "")),
                         content=str(item.get("content", "")),
@@ -628,12 +827,63 @@ class GameStore:
         self,
         world_id: str,
         *,
+        instance_id: str | None = None,
         visibilities: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         with Session(self.engine) as session:
             stmt = select(KnowledgeChunkRow).where(KnowledgeChunkRow.world_id == world_id)
+            if instance_id is not None:
+                stmt = stmt.where(KnowledgeChunkRow.instance_id == instance_id)
             if visibilities:
                 stmt = stmt.where(KnowledgeChunkRow.visibility.in_(visibilities))
+            rows = session.scalars(stmt).all()
+            return [
+                {
+                    "chunk_id": r.chunk_id,
+                    "world_id": r.world_id,
+                    "instance_id": r.instance_id or "",
+                    "doc_name": r.doc_name,
+                    "title": r.title,
+                    "content": r.content,
+                    "visibility": r.visibility,
+                    "embedding_model": r.embedding_model,
+                    "embedding_dim": r.embedding_dim,
+                    "embedding_blob": r.embedding_blob,
+                    "updated_at": r.updated_at,
+                }
+                for r in rows
+            ]
+
+    def delete_knowledge_chunks(
+        self,
+        world_id: str,
+        doc_name: str | None = None,
+        *,
+        instance_id: str | None = None,
+    ) -> int:
+        with Session(self.engine) as session:
+            stmt = select(KnowledgeChunkRow).where(KnowledgeChunkRow.world_id == world_id)
+            if instance_id is not None:
+                stmt = stmt.where(KnowledgeChunkRow.instance_id == instance_id)
+            if doc_name is not None:
+                stmt = stmt.where(KnowledgeChunkRow.doc_name == doc_name)
+            rows = session.scalars(stmt).all()
+            count = len(rows)
+            for row in rows:
+                session.delete(row)
+            session.commit()
+            return count
+
+    def list_run_lore_chunks(
+        self,
+        run_id: str,
+        *,
+        visibilities: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        with Session(self.engine) as session:
+            stmt = select(RunLoreChunkRow).where(RunLoreChunkRow.run_id == run_id)
+            if visibilities:
+                stmt = stmt.where(RunLoreChunkRow.visibility.in_(visibilities))
             rows = session.scalars(stmt).all()
             return [
                 {
@@ -650,18 +900,6 @@ class GameStore:
                 }
                 for r in rows
             ]
-
-    def delete_knowledge_chunks(self, world_id: str, doc_name: str | None = None) -> int:
-        with Session(self.engine) as session:
-            stmt = select(KnowledgeChunkRow).where(KnowledgeChunkRow.world_id == world_id)
-            if doc_name is not None:
-                stmt = stmt.where(KnowledgeChunkRow.doc_name == doc_name)
-            rows = session.scalars(stmt).all()
-            count = len(rows)
-            for row in rows:
-                session.delete(row)
-            session.commit()
-            return count
 
     # ---------- MemoryFact CRUD ----------
 

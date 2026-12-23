@@ -255,6 +255,108 @@ export interface MapGenConfig {
   enemy_strength: number
 }
 
+export interface ScenarioChoice {
+  id: string
+  label: string
+  description?: string
+  set_flags?: string[]
+}
+
+export interface ScenarioEvent {
+  id: string
+  anchor: string
+  title: string
+  description?: string
+  choices: ScenarioChoice[]
+}
+
+export interface ScenarioQuest {
+  id: string
+  title: string
+  description?: string
+  all_of: string[]
+}
+
+export interface ScenarioEnding {
+  id: string
+  label: string
+  description?: string
+  trigger: 'before_final' | 'boss_cleared'
+  all_of: string[]
+}
+
+export interface ScenarioConfig {
+  schema_version: 1
+  flags: string[]
+  events: ScenarioEvent[]
+  quests: ScenarioQuest[]
+  endings: ScenarioEnding[]
+}
+
+export interface PublicScenarioPendingEvent {
+  event_id: string
+  title: string
+  description: string
+  is_ending: boolean
+  choices: Array<{
+    id: string
+    label: string
+    description?: string
+  }>
+}
+
+export interface PublicScenarioQuest {
+  id: string
+  title: string
+  description?: string
+  status: 'active' | 'completed' | 'missed'
+}
+
+export interface PublicScenarioEnding {
+  id: string
+  label: string
+  description?: string
+  trigger: 'before_final' | 'boss_cleared'
+}
+
+export interface PublicScenarioState {
+  schema_version: number
+  quests: PublicScenarioQuest[]
+  pending_event: PublicScenarioPendingEvent | null
+  final_ending: PublicScenarioEnding | null
+  key_choices: Array<{
+    event_id: string
+    event_title: string
+    choice_id: string
+    choice_label: string
+  }>
+}
+
+export interface WorldDiagnostic {
+  filename: string
+  error: string
+}
+
+export interface WorldValidationResult {
+  valid: boolean
+  unverified: boolean
+  errors: Array<{ path: string; message: string }>
+  warnings: string[]
+  routes: Array<{
+    ending_id: string
+    ending_label: string
+    trigger: string
+    steps: string[]
+  }>
+  counterexamples: Array<{
+    node_id: string
+    cause: string
+    steps: string[]
+    message: string
+  }>
+  flag_sources: Record<string, string[]>
+}
+
 export interface WorldMeta {
   world_id?: string
   title?: string
@@ -262,6 +364,10 @@ export interface WorldMeta {
   background_prompt?: string
   goal?: string
   map_config?: MapGenConfig
+  run_id?: string
+  instance_id?: string
+  revision?: number
+  has_scenario?: boolean
 }
 
 export interface WorldTemplateSummary {
@@ -271,6 +377,11 @@ export interface WorldTemplateSummary {
   goal: string
   node_count: number
   enemy_count: number
+  has_scenario?: boolean
+  has_static_map?: boolean
+  instance_id?: string
+  revision?: number
+  content_digest?: string
   map_config?: MapGenConfig
 }
 
@@ -284,6 +395,10 @@ export interface WorldTemplateDetail {
   start_node_id?: string | null
   nodes?: MapNode[]
   enemies?: Entity[]
+  scenario?: ScenarioConfig | null
+  instance_id?: string
+  revision?: number
+  content_digest?: string
 }
 
 export interface CharacterProfile {
@@ -330,8 +445,12 @@ export interface NodeSummary {
 
 export interface GameSnapshot {
   world: WorldState
+  run_id?: string
+  instance_id?: string
+  revision?: number
   world_meta?: WorldMeta
   game_status?: 'playing' | 'victory' | 'defeat'
+  scenario?: PublicScenarioState | null
   current_node: MapNode | null
   can_move?: boolean
   move_lock_reason?: string | null

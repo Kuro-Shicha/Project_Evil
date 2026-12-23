@@ -2,6 +2,7 @@ from collections import deque
 from collections.abc import Callable
 import threading
 from typing import Any
+import uuid
 
 from app.core.default_lorebooks import seed_default_lorebooks
 from app.core.dice import roll_check
@@ -18,8 +19,9 @@ from app.core.models import (
     StatusEffect,
     calculate_derived_vitals,
 )
-from app.core.world_loader import load_world_template
-from app.database.store import GameStore
+from app.core.scenario_models import ScenarioConfig
+from app.core.world_loader import compute_template_digest, load_world_template
+from app.database.store import ConcurrencyError, GameStore
 from app.services.check_service import CheckNpcMixin
 from app.services.combat_service import (
     SPELL_MP_COST,
@@ -34,7 +36,16 @@ from app.services.rules.entity_rules import (
     cleanse_first_negative_status as _rule_cleanse_first_negative_status,
     determine_risk_level as _rule_determine_risk_level,
     ensure_game_active as _rule_ensure_game_active,
+    get_move_lock_reason as _rule_get_move_lock_reason,
     tick_status_effects as _rule_tick_status_effects,
+)
+from app.services.scenario_service import (
+    apply_scenario_choice,
+    build_public_scenario_state,
+    init_scenario_runtime,
+    should_defer_boss_combat,
+    sync_scenario_for_node,
+    validate_scenario_on_map,
 )
 from app.services.skill_service import SkillMixin
 from app.services.town_shop_service import TownShopMixin
@@ -174,12 +185,20 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
         map_config: MapGenConfig | dict[str, Any] | None = None,
         starter_skill: dict[str, Any] | Skill | None = None,
         player_bio: str = "",
+        worlds_dir=None,
     ) -> dict:
-        """从世界观配置初始化全新一局游戏（支持玩家自定义地图层数、每层节点数、节点权重与敌人强度）"""
-        self._clear_combat_reward_cache()
-        self._clear_node_render_cache()
+        """从世界观配置初始化全新一局游戏（先在内存中校验并准备全部数据，再单事务原子替换活动对局）。"""
         with self._lock:
-            tpl = load_world_template(world_id)
+            tpl = (
+                load_world_template(world_id, worlds_dir)
+                if worlds_dir is not None
+                else load_world_template(world_id)
+            )
+            digest = compute_template_digest(tpl)
+            inst = self.store.sync_world_instance(tpl.world_id, digest)
+            instance_id = inst["instance_id"]
+            revision = inst["revision"]
+
             alloc = allocation or dict(DEFAULT_ALLOCATION)
             attrs = Attributes.from_player_allocation(**alloc)
             max_hp, max_mp = calculate_derived_vitals(attrs)
@@ -191,7 +210,48 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
             else:
                 effective_map_cfg = tpl.map_config
 
-            world_meta = {
+            scenario_cfg = tpl.scenario
+            if scenario_cfg is not None and scenario_cfg.uses_static_node_anchors:
+                if use_random_map is True and map_config is not None:
+                    raise ValueError("该剧本包含固定节点锚点 node:<id>，不能与自定义随机地图同时启用")
+                should_generate_random = False
+            else:
+                should_generate_random = (
+                    (use_random_map is True)
+                    or (map_config is not None)
+                    or (not tpl.nodes)
+                )
+
+            if should_generate_random:
+                map_nodes, cloned_enemies, start_node_id = generate_layered_map_skeleton(
+                    preset_enemies=tpl.enemies,
+                    map_config=effective_map_cfg,
+                )
+            else:
+                map_nodes, cloned_enemies, start_node_id = self._build_map_from_template(
+                    template_nodes=tpl.nodes,
+                    preset_enemies=tpl.enemies,
+                    start_node_id=tpl.start_node_id or tpl.nodes[0].node_id,
+                )
+
+            # 若配置了声明式任务/结局规则，在实际生成的地图上再次校验可达性（失败不破坏原局！）
+            scenario_runtime: dict[str, Any] | None = None
+            if scenario_cfg is not None:
+                check_res = validate_scenario_on_map(
+                    scenario_cfg,
+                    map_nodes,
+                    start_node_id,
+                    is_dynamic_map=should_generate_random,
+                )
+                if not check_res["valid"]:
+                    first_err = check_res["errors"][0]["message"] if check_res["errors"] else "规则校验失败"
+                    raise ValueError(f"剧本规则在当前地图上验证失败：{first_err}")
+                scenario_runtime = init_scenario_runtime(
+                    scenario_cfg, map_nodes, start_node_id
+                )
+
+            run_id = f"run_{uuid.uuid4().hex[:12]}"
+            world_meta: dict[str, Any] = {
                 "world_id": tpl.world_id,
                 "title": tpl.title,
                 "genre": tpl.genre,
@@ -199,7 +259,15 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 "goal": tpl.goal,
                 "map_config": effective_map_cfg.model_dump(mode="json"),
                 "game_status": "playing",
+                "run_id": run_id,
+                "instance_id": instance_id,
+                "revision": revision,
+                "lore_frozen": True,
+                "use_random_map": should_generate_random,
             }
+            if scenario_cfg is not None and scenario_runtime is not None:
+                world_meta["scenario_config"] = scenario_cfg.model_dump(mode="json")
+                world_meta["scenario_runtime"] = scenario_runtime
 
             if isinstance(starter_skill, Skill):
                 initial_skill = starter_skill.model_copy(deep=True)
@@ -230,25 +298,19 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 inventory=InventoryGrid(cols=6, rows=5, items=[], pending_loot=[]),
             )
 
-            should_generate_random = (
-                use_random_map is True
-                or map_config is not None
-                or not tpl.nodes
+            # 按需为内置剧本一次性初始化默认世界书（仅限内置 ID，自定义世界绝不注入）
+            seed_default_lorebooks(self.store, tpl.world_id, instance_id=instance_id)
+            # 冻结本局所需世界书切片到独立的 run_lore_chunks 快照
+            frozen_lore = self.store.list_knowledge_chunks(
+                tpl.world_id, instance_id=instance_id
             )
-            if should_generate_random:
-                map_nodes, cloned_enemies, start_node_id = generate_layered_map_skeleton(
-                    preset_enemies=tpl.enemies,
-                    map_config=effective_map_cfg,
+            if not frozen_lore:
+                # 兼容旧数据迁移：仅当该世界尚无带 instance_id 的切片时，读取旧的空 instance_id 切片
+                legacy_lore = self.store.list_knowledge_chunks(
+                    tpl.world_id, instance_id=""
                 )
-            else:
-                map_nodes, cloned_enemies, start_node_id = self._build_map_from_template(
-                    template_nodes=tpl.nodes,
-                    preset_enemies=tpl.enemies,
-                    start_node_id=tpl.start_node_id or tpl.nodes[0].node_id,
-                )
-
-            self.store.reset()
-            seed_default_lorebooks(self.store, tpl.world_id)
+                if legacy_lore:
+                    frozen_lore = legacy_lore
 
             all_entities_map: dict[str, Entity] = {
                 player.entity_id: player,
@@ -265,14 +327,20 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                     prev_node_name=None,
                 )
 
-            self.store.commit_turn(
+            # 单事务原子替换活动对局（任何错误发生前都不会触碰旧局数据）
+            self.store.replace_active_run(
+                run_id=run_id,
                 version=0,
                 action_count=0,
                 current_node_id=start_node_id,
                 entities=[player, *cloned_enemies, *spawned_entities],
                 nodes=map_nodes,
                 meta=world_meta,
+                run_lore_chunks=frozen_lore,
             )
+            self._clear_combat_reward_cache()
+            self._clear_node_render_cache()
+
             snapshot = self.get_snapshot()
             start_node_obj = next((n for n in map_nodes if n.node_id == start_node_id), None)
             node_map = {n.node_id: n for n in map_nodes}
@@ -370,14 +438,55 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
         if player_ent is not None and not player_ent.is_alive:
             game_status = "defeat"
 
+        raw_scenario = world_meta.get("scenario_config")
+        raw_runtime = world_meta.get("scenario_runtime")
+        scenario_cfg = (
+            ScenarioConfig.model_validate(raw_scenario)
+            if isinstance(raw_scenario, dict)
+            else None
+        )
+        public_scenario = build_public_scenario_state(
+            scenario_cfg,
+            raw_runtime if isinstance(raw_runtime, dict) else None,
+            game_status=game_status,
+        )
+
+        # 未处理的剧情卡/终局卡阻止移动
+        if (
+            move_lock_reason is None
+            and isinstance(public_scenario, dict)
+            and isinstance(public_scenario.get("pending_event"), dict)
+        ):
+            pe = public_scenario["pending_event"]
+            move_lock_reason = f"请先处理当前剧情抉择「{pe.get('title', '')}」"
+
+        # 公开 world_meta 白名单（排除内部冻结规则、未解锁条件与私密字段）
+        public_meta = {
+            "world_id": world_meta.get("world_id", ""),
+            "title": world_meta.get("title", ""),
+            "genre": world_meta.get("genre", ""),
+            "background_prompt": world_meta.get("background_prompt", ""),
+            "goal": world_meta.get("goal", ""),
+            "map_config": world_meta.get("map_config"),
+            "game_status": game_status,
+            "run_id": world_meta.get("run_id"),
+            "instance_id": world_meta.get("instance_id"),
+            "revision": world_meta.get("revision"),
+            "has_scenario": scenario_cfg is not None,
+        }
+
         return {
             "world": {
                 "version": world["version"],
                 "action_count": world["action_count"],
                 "current_node_id": world["current_node_id"],
             },
-            "world_meta": world_meta,
+            "run_id": world_meta.get("run_id"),
+            "instance_id": world_meta.get("instance_id"),
+            "revision": world_meta.get("revision"),
+            "world_meta": public_meta,
             "game_status": game_status,
+            "scenario": public_scenario,
             "current_node": current_node.model_dump(mode="json") if current_node else None,
             "can_move": move_lock_reason is None and game_status == "playing",
             "move_lock_reason": move_lock_reason,
@@ -406,6 +515,11 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
             lock_reason = self._get_move_lock_reason(current_node, all_entities)
             if lock_reason is not None:
                 raise ValueError(lock_reason)
+
+            world_meta_pre = dict(world.get("meta") or {})
+            pre_rt = world_meta_pre.get("scenario_runtime")
+            if isinstance(pre_rt, dict) and isinstance(pre_rt.get("pending_event"), dict):
+                raise ValueError(f"请先处理当前剧情抉择「{pre_rt['pending_event'].get('title', '')}」")
 
             if target_node_id not in current_node.neighbor_nodes:
                 raise ValueError(f"无法从【{current_node.node_name}】直接前往【{target_node.node_name}】")
@@ -456,15 +570,38 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 or player.hp != hp_before
             )
 
-            world_meta = world.get("meta") or {}
+            world_meta = dict(world.get("meta") or {})
             genre = world_meta.get("genre", "暗黑奇幻")
-            triggered_event, spawned_entities = self._prepare_node_event(
-                target_node,
-                all_entities=all_entities,
-                genre=genre,
-                world_meta=world_meta,
-                prev_node_name=current_node.node_name,
-            )
+
+            # 先同步 V0.2 声明式剧情事件/终点前主动结局，若需暂停则推迟强制战斗生成
+            raw_scenario = world_meta.get("scenario_config")
+            raw_runtime = world_meta.get("scenario_runtime")
+            defer_boss_combat = False
+            pending_scenario_event = None
+            if isinstance(raw_scenario, dict) and isinstance(raw_runtime, dict):
+                sc_cfg = ScenarioConfig.model_validate(raw_scenario)
+                pending_scenario_event = sync_scenario_for_node(
+                    raw_runtime, sc_cfg, target_node.node_id
+                )
+                world_meta["scenario_runtime"] = raw_runtime
+                defer_boss_combat = should_defer_boss_combat(
+                    raw_runtime, sc_cfg, target_node.node_id
+                )
+
+            if defer_boss_combat:
+                target_node.visited = True
+                target_node.event_resolved = True
+                target_node.active_event = None
+                triggered_event = None
+                spawned_entities: list[Entity] = []
+            else:
+                triggered_event, spawned_entities = self._prepare_node_event(
+                    target_node,
+                    all_entities=all_entities,
+                    genre=genre,
+                    world_meta=world_meta,
+                    prev_node_name=current_node.node_name,
+                )
 
             events_to_append: list[tuple[int, str, dict[str, Any]]] = [
                 (
@@ -511,6 +648,7 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 entities=entities_to_save,
                 nodes=[target_node],
                 events=events_to_append,
+                meta=world_meta,
             )
 
             prefetch_enemies: list[Entity] = []
@@ -534,6 +672,7 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
                 "action_count": new_action_count,
                 "current_node": target_node.model_dump(mode="json"),
                 "triggered_event": triggered_event.model_dump(mode="json") if triggered_event else None,
+                "pending_scenario_event": pending_scenario_event,
                 "bonus_dice_event": bonus_dice_event,
             }
 
@@ -555,3 +694,101 @@ class GameService(SkillMixin, CombatMixin, TownShopMixin, CheckNpcMixin, EventMi
             )
 
         return result_payload
+
+    def resolve_scenario_choice(
+        self,
+        *,
+        event_id: str,
+        choice_id: str,
+        run_id: str | None = None,
+        expected_version: int | None = None,
+        player_id: str = "player_1",
+    ) -> dict[str, Any]:
+        """执行 V0.2 声明式剧情选择或终局选择 ($ending)，单事务原子落库并防重放。"""
+        with self._lock:
+            world, current_node, player = self._load_active_context(player_id)
+            world_meta = dict(world.get("meta") or {})
+            if run_id is not None and world_meta.get("run_id") != run_id:
+                raise ConcurrencyError("对局已切换（run_id 不匹配），请刷新后重试")
+            if expected_version is not None and world["version"] != expected_version:
+                raise ConcurrencyError(
+                    f"世界状态版本冲突（期望 version={expected_version}，当前 {world['version']}），请刷新后重试"
+                )
+
+            raw_scenario = world_meta.get("scenario_config")
+            raw_runtime = world_meta.get("scenario_runtime")
+            if not isinstance(raw_scenario, dict) or not isinstance(raw_runtime, dict):
+                raise ValueError("当前对局未配置自定义任务与结局规则")
+
+            sc_cfg = ScenarioConfig.model_validate(raw_scenario)
+            runtime_copy = dict(raw_runtime)
+            outcome = apply_scenario_choice(
+                runtime=runtime_copy,
+                scenario=sc_cfg,
+                current_node_id=current_node.node_id,
+                event_id=event_id,
+                choice_id=choice_id,
+            )
+
+            world_meta["scenario_runtime"] = runtime_copy
+            victory_now = bool(outcome["victory_now"])
+            if victory_now:
+                world_meta["game_status"] = "victory"
+
+            spawned_entities: list[Entity] = []
+            nodes_to_save: list[MapNode] = []
+            if outcome["start_boss_combat"] and not victory_now:
+                all_entities = {e.entity_id: e for e in self.store.list_entities()}
+                current_node.event_resolved = False
+                _, spawned_entities = self._prepare_node_event(
+                    current_node,
+                    all_entities=all_entities,
+                    genre=world_meta.get("genre", "暗黑奇幻"),
+                    world_meta=world_meta,
+                    prev_node_name=None,
+                )
+                nodes_to_save.append(current_node)
+
+            new_version = world["version"] + 1
+            events_to_append: list[tuple[int, str, dict[str, Any]]] = [
+                (
+                    new_version,
+                    "scenario_choice",
+                    {
+                        "event_id": event_id,
+                        "choice_id": choice_id,
+                        "summary": outcome["summary"],
+                        "ending": outcome["ending"],
+                    },
+                )
+            ]
+            if victory_now:
+                new_version = self._append_victory_event(
+                    events_to_append,
+                    new_version,
+                    True,
+                    player,
+                    current_node,
+                    world_meta,
+                )
+
+            self.store.commit_turn(
+                version=new_version,
+                action_count=world["action_count"],
+                current_node_id=current_node.node_id,
+                expected_version=world["version"],
+                entities=spawned_entities,
+                nodes=nodes_to_save,
+                events=events_to_append,
+                meta=world_meta,
+            )
+            return {
+                "version": new_version,
+                "event_id": event_id,
+                "choice_id": choice_id,
+                "summary": outcome["summary"],
+                "victory": victory_now,
+                "ending": outcome["ending"],
+                "start_boss_combat": outcome["start_boss_combat"],
+                "next_pending_event": outcome["next_pending"],
+            }

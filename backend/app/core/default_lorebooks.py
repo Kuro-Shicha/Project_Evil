@@ -58,7 +58,7 @@ DEFAULT_LOREBOOKS: dict[str, list[dict[str, str]]] = {
 }
 
 
-def seed_default_lorebooks(store: GameStore, world_id: str) -> int:
+def seed_default_lorebooks(store: GameStore, world_id: str, instance_id: str = "") -> int:
     """
     为内置世界观一次性初始化默认世界书（通过 app_settings 标记，避免用户手动删除后在 reset 时复活）。
     返回本次新写入的切片总数。
@@ -66,10 +66,10 @@ def seed_default_lorebooks(store: GameStore, world_id: str) -> int:
     docs = DEFAULT_LOREBOOKS.get(world_id)
     if not docs:
         return 0
-    seed_key = f"lore_seeded:{world_id}"
+    seed_key = f"lore_seeded:{world_id}:{instance_id}" if instance_id else f"lore_seeded:{world_id}"
     if store.get_setting(seed_key) == "1":
         return 0
-    if store.list_knowledge_chunks(world_id):
+    if store.list_knowledge_chunks(world_id, instance_id=instance_id if instance_id else None):
         store.set_setting(seed_key, "1")
         return 0
 
@@ -82,6 +82,7 @@ def seed_default_lorebooks(store: GameStore, world_id: str) -> int:
                 doc_name=doc["doc_name"],
                 content=doc["content"],
                 visibility=doc["visibility"],
+                instance_id=instance_id,
             )
             total_chunks += int(res.get("chunk_count") or 0)
         except Exception as exc:

@@ -7,8 +7,10 @@ import type {
   LLMConfigItem,
   MapGenConfig,
   TurnResultPayload,
+  WorldDiagnostic,
   WorldTemplateDetail,
   WorldTemplateSummary,
+  WorldValidationResult,
 } from '../types/game'
 
 interface StreamActionCallbacks {
@@ -133,41 +135,130 @@ export async function deleteCharacter(profileId: string): Promise<void> {
 
 // ==================== 世界观剧本 CRUD ====================
 
+export async function fetchWorldsWithDiagnostics(): Promise<{
+  worlds: WorldTemplateSummary[]
+  diagnostics: WorldDiagnostic[]
+}> {
+  const data = await requestJson<{
+    worlds?: WorldTemplateSummary[]
+    diagnostics?: WorldDiagnostic[]
+  }>('/api/game/worlds', '获取世界观剧本列表失败')
+  return {
+    worlds: data.worlds ?? [],
+    diagnostics: data.diagnostics ?? [],
+  }
+}
+
 export async function fetchWorlds(): Promise<WorldTemplateSummary[]> {
-  const data = await requestJson<{ worlds?: WorldTemplateSummary[] }>(
-    '/api/game/worlds',
-    '获取世界观剧本列表失败',
-  )
-  return data.worlds ?? []
+  const res = await fetchWorldsWithDiagnostics()
+  return res.worlds
 }
 
 export async function fetchWorldDetail(worldId: string): Promise<WorldTemplateDetail> {
-  const data = await requestJson<{ world: WorldTemplateDetail }>(
+  const data = await requestJson<{
+    world: WorldTemplateDetail
+    instance_id?: string
+    revision?: number
+    content_digest?: string
+  }>(
     `/api/game/worlds/${encodeURIComponent(worldId)}`,
     '获取剧本详情失败',
   )
-  return data.world
+  return {
+    ...data.world,
+    instance_id: data.instance_id,
+    revision: data.revision,
+    content_digest: data.content_digest,
+  }
+}
+
+export function validateWorldTemplate(
+  rawTemplate: Record<string, unknown>,
+): Promise<WorldValidationResult> {
+  return requestJson('/api/game/worlds/validate', '试跑校验失败', {
+    method: 'POST',
+    body: rawTemplate,
+  })
 }
 
 export function uploadWorldTemplate(
   rawTemplate: Record<string, unknown>,
+  options?: { replace?: boolean },
 ): Promise<{ status: string; world: WorldTemplateSummary }> {
-  return requestJson('/api/game/worlds/upload', '保存剧本失败', {
+  const suffix = options?.replace ? '?replace=true' : ''
+  return requestJson(`/api/game/worlds/upload${suffix}`, '保存剧本失败', {
     method: 'POST',
     body: rawTemplate,
   })
+}
+
+export async function patchWorldTemplate(
+  worldId: string,
+  patch: Record<string, unknown>,
+): Promise<WorldTemplateDetail> {
+  const data = await requestJson<{
+    world: WorldTemplateDetail
+    instance_id?: string
+    revision?: number
+    content_digest?: string
+  }>(`/api/game/worlds/${encodeURIComponent(worldId)}`, '局部更新剧本失败', {
+    method: 'PATCH',
+    body: patch,
+  })
+  return {
+    ...data.world,
+    instance_id: data.instance_id,
+    revision: data.revision,
+    content_digest: data.content_digest,
+  }
 }
 
 export async function updateWorldTemplate(
   worldId: string,
   rawTemplate: Record<string, unknown>,
 ): Promise<WorldTemplateDetail> {
-  const data = await requestJson<{ world: WorldTemplateDetail }>(
+  const data = await requestJson<{
+    world: WorldTemplateDetail
+    instance_id?: string
+    revision?: number
+    content_digest?: string
+  }>(
     `/api/game/worlds/${encodeURIComponent(worldId)}`,
     '更新剧本失败',
     { method: 'PUT', body: rawTemplate },
   )
-  return data.world
+  return {
+    ...data.world,
+    instance_id: data.instance_id,
+    revision: data.revision,
+    content_digest: data.content_digest,
+  }
+}
+
+export function submitScenarioChoice(payload: {
+  run_id: string
+  expected_version: number
+  event_id: string
+  choice_id: string
+}): Promise<{
+  result: Record<string, unknown>
+  rolls: unknown[]
+  state_changes: Array<{
+    scope: 'world' | 'entity' | 'attribute'
+    entity_id?: string
+    entity_name?: string
+    field: string
+    before: unknown
+    after: unknown
+    delta?: number
+  }>
+  scenario_log?: FeedItem | null
+  snapshot: GameSnapshot
+}> {
+  return requestJson('/api/game/scenario/choice', '提交剧情选择失败', {
+    method: 'POST',
+    body: payload,
+  })
 }
 
 export async function deleteWorldTemplate(worldId: string): Promise<void> {
